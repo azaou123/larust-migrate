@@ -82,6 +82,8 @@ name = "{pkg_name}"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+
 [lib]
 name = "app"
 path = "src/lib.rs"
