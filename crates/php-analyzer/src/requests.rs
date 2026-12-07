@@ -72,6 +72,8 @@ fn extract_requests_from_program(rel_path: &str, program: &Program<'_>) -> Vec<F
                 name,
                 file_path: self.rel_path.to_string(),
                 rules,
+                controller: None,
+                action: None,
             });
         }
     }
@@ -84,7 +86,7 @@ fn extract_requests_from_program(rel_path: &str, program: &Program<'_>) -> Vec<F
     visitor.requests
 }
 
-fn extract_rules_map(expr: &Expression<'_>) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn extract_rules_map(expr: &Expression<'_>) -> BTreeMap<String, Vec<String>> {
     let elements = match expr {
         Expression::Parenthesized(p) => return extract_rules_map(p.expression),
         Expression::Array(arr) => &arr.elements,

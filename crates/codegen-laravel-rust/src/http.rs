@@ -166,8 +166,19 @@ fn render_form_request(req: &FormRequestDef) -> String {
     let _ = writeln!(out, "#[validate(anyone)]");
     let _ = writeln!(out, "pub struct {} {{", req.name);
 
+    let mut seen_fields = BTreeSet::new();
     for (field, rules) in &req.rules {
+        if field.contains('.') || field.contains('*') {
+            let _ = writeln!(
+                out,
+                "    // TODO(migrate): nested/wildcard validation field `{field}`"
+            );
+            continue;
+        }
         let rust_name = sanitize_ident(field);
+        if !seen_fields.insert(rust_name.clone()) {
+            continue;
+        }
         let (rust_type, attrs, todo_notes) = map_validation_rules(rules);
 
         for note in todo_notes {
@@ -191,6 +202,9 @@ fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) 
     let is_bool = rules.iter().any(|r| r == "boolean" || r == "bool");
     let is_int = rules.iter().any(|r| r == "integer" || r == "int");
     let is_float = rules.iter().any(|r| r == "numeric" || r == "float");
+    let is_file = rules.iter().any(|r| {
+        r == "file" || r == "image" || r.starts_with("mimes:") || r.starts_with("mimetypes:")
+    });
 
     let base_type = if is_bool {
         "bool"
@@ -213,24 +227,58 @@ fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) 
 
     for rule in rules {
         if rule == "required" {
-            attrs.push("required".to_string());
-        } else if rule == "email" {
+            if base_type == "String" {
+                attrs.push("required".to_string());
+            }
+        } else if rule == "email" && base_type == "String" {
             attrs.push("email".to_string());
-        } else if rule == "url" {
+        } else if rule == "url" && base_type == "String" {
             attrs.push("url".to_string());
-        } else if rule == "uuid" {
+        } else if rule == "uuid" && base_type == "String" {
             attrs.push("uuid".to_string());
         } else if let Some(val) = rule.strip_prefix("max:") {
-            if base_type == "String" {
-                attrs.push(format!("max_length({val})"));
-            } else {
-                attrs.push(format!("max({val})"));
+            if is_file {
+                todos.push(format!("file size rule `{rule}`"));
+            } else if base_type == "String" {
+                if let Ok(n) = val.parse::<u64>() {
+                    attrs.push(format!("max_length({n})"));
+                } else {
+                    todos.push(format!("unmapped validation rule `{rule}`"));
+                }
+            } else if base_type == "i64" {
+                if let Ok(n) = val.parse::<i64>() {
+                    attrs.push(format!("max_value({n})"));
+                } else {
+                    todos.push(format!("unmapped validation rule `{rule}`"));
+                }
+            } else if base_type == "f64" {
+                if let Ok(n) = val.parse::<f64>() {
+                    attrs.push(format!("max_value({n})"));
+                } else {
+                    todos.push(format!("unmapped validation rule `{rule}`"));
+                }
             }
         } else if let Some(val) = rule.strip_prefix("min:") {
-            if base_type == "String" {
-                attrs.push(format!("min_length({val})"));
-            } else {
-                attrs.push(format!("min({val})"));
+            if is_file {
+                todos.push(format!("file size rule `{rule}`"));
+            } else if base_type == "String" {
+                if let Ok(n) = val.parse::<u64>() {
+                    attrs.push(format!("min_length({n})"));
+                } else {
+                    todos.push(format!("unmapped validation rule `{rule}`"));
+                }
+            } else if base_type == "i64" {
+                if let Ok(n) = val.parse::<i64>() {
+                    attrs.push(format!("min_value({n})"));
+                } else {
+                    todos.push(format!("unmapped validation rule `{rule}`"));
+                }
+            } else if base_type == "f64" {
+                if let Ok(n) = val.parse::<f64>() {
+                    attrs.push(format!("min_value({n})"));
+                } else {
+                    todos.push(format!("unmapped validation rule `{rule}`"));
+                }
             }
         } else if matches!(
             rule.as_str(),
@@ -249,17 +297,47 @@ fn render_controller(
     ctrl: &ControllerDef,
     project: &LaravelProject,
 ) -> (String, BTreeMap<String, usize>) {
-    let mut out = String::new();
-    let _ = writeln!(out, "// Migrated from: {}", ctrl.file_path);
-
     let route_params_by_action = collect_route_params_for_controller(&ctrl.name, project);
+    let mut request_by_action: BTreeMap<String, &FormRequestDef> = BTreeMap::new();
+    for req in &project.form_requests {
+        if req.controller.as_deref() == Some(ctrl.name.as_str())
+            && let Some(action) = &req.action
+        {
+            request_by_action.entry(action.clone()).or_insert(req);
+        }
+    }
+
     let uses_params = ctrl
         .actions
         .iter()
         .any(|a| route_params_by_action.get(a).is_some_and(|p| !p.is_empty()));
+    let uses_valid = ctrl
+        .actions
+        .iter()
+        .any(|a| request_by_action.contains_key(a));
 
-    if uses_params {
+    let mut out = String::new();
+    let _ = writeln!(out, "// Migrated from: {}", ctrl.file_path);
+
+    if uses_params || uses_valid {
         let _ = writeln!(out, "use laravel::prelude::*;");
+    }
+
+    let mut imported_reqs = BTreeSet::new();
+    for action in &ctrl.actions {
+        if let Some(req) = request_by_action.get(action) {
+            imported_reqs.insert(req.name.as_str());
+        }
+    }
+    if !imported_reqs.is_empty() {
+        let reqs: Vec<_> = imported_reqs.into_iter().collect();
+        if reqs.len() == 1 {
+            let _ = writeln!(out, "use crate::http::requests::{};", reqs[0]);
+        } else {
+            let _ = writeln!(out, "use crate::http::requests::{{{}}};", reqs.join(", "));
+        }
+    }
+    if uses_params || uses_valid {
         let _ = writeln!(out);
     }
 
@@ -280,29 +358,17 @@ fn render_controller(
             .unwrap_or_default();
         emitted_counts.insert(action.clone(), params.len());
 
-        let _ = writeln!(
-            out,
-            "// TODO(migrate): port business logic from {}::{}()",
-            ctrl.file_path, action
-        );
-        if params.is_empty() {
-            let _ = writeln!(
-                out,
-                "pub async fn {fn_name}() -> laravel::Result<String> {{"
-            );
-            let _ = writeln!(out, "    Ok(format!(\"TODO: {}.{}\"))", ctrl.name, action);
-        } else if params.len() == 1 {
+        let req_arg = request_by_action
+            .get(action)
+            .map(|req| format!("Valid(_input): Valid<{}>", req.name));
+
+        let mut fn_args = Vec::new();
+        let mut param_idents = Vec::new();
+        if params.len() == 1 {
             let param_ident = sanitize_ident(&params[0]);
-            let _ = writeln!(
-                out,
-                "pub async fn {fn_name}(Params({param_ident}): Params<String>) -> laravel::Result<String> {{"
-            );
-            let _ = writeln!(
-                out,
-                "    Ok(format!(\"TODO: {}.{} ({{{param_ident}}})\"))",
-                ctrl.name, action
-            );
-        } else {
+            fn_args.push(format!("Params({param_ident}): Params<String>"));
+            param_idents.push(param_ident);
+        } else if params.len() > 1 {
             let mut idents = Vec::new();
             let mut seen_idents = BTreeSet::new();
             for (i, p) in params.iter().enumerate() {
@@ -314,12 +380,37 @@ fn render_controller(
                 idents.push(ident);
             }
             let types = vec!["String"; idents.len()].join(", ");
+            fn_args.push(format!(
+                "Params(({})): Params<({types})>",
+                idents.join(", ")
+            ));
+            param_idents = idents;
+        }
+        if let Some(valid_arg) = req_arg {
+            fn_args.push(valid_arg);
+        }
+
+        let _ = writeln!(
+            out,
+            "// TODO(migrate): port business logic from {}::{}()",
+            ctrl.file_path, action
+        );
+        let _ = writeln!(
+            out,
+            "pub async fn {fn_name}({}) -> laravel::Result<String> {{",
+            fn_args.join(", ")
+        );
+        if param_idents.len() == 1 {
+            let p = &param_idents[0];
             let _ = writeln!(
                 out,
-                "pub async fn {fn_name}(Params(({})): Params<({types})>) -> laravel::Result<String> {{",
-                idents.join(", ")
+                "    Ok(format!(\"TODO: {}.{} ({{{p}}})\"))",
+                ctrl.name, action
             );
-            let _ = writeln!(out, "    let _ = ({});", idents.join(", "));
+        } else if param_idents.len() > 1 {
+            let _ = writeln!(out, "    let _ = ({});", param_idents.join(", "));
+            let _ = writeln!(out, "    Ok(format!(\"TODO: {}.{}\"))", ctrl.name, action);
+        } else {
             let _ = writeln!(out, "    Ok(format!(\"TODO: {}.{}\"))", ctrl.name, action);
         }
         let _ = writeln!(out, "}}");
@@ -456,4 +547,32 @@ fn render_routes_file(
     }
     let _ = writeln!(out, "}}");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_validation_rules;
+
+    #[test]
+    fn maps_string_and_numeric_validation_bounds() {
+        let (ty, attrs, todos) = map_validation_rules(&[
+            "required".to_string(),
+            "string".to_string(),
+            "min:3".to_string(),
+            "max:255".to_string(),
+        ]);
+        assert_eq!(ty, "String");
+        assert_eq!(attrs, vec!["required", "min_length(3)", "max_length(255)"]);
+        assert!(todos.is_empty());
+
+        let (num_ty, num_attrs, num_todos) = map_validation_rules(&[
+            "required".to_string(),
+            "integer".to_string(),
+            "min:-1".to_string(),
+            "max:100".to_string(),
+        ]);
+        assert_eq!(num_ty, "i64");
+        assert_eq!(num_attrs, vec!["min_value(-1)", "max_value(100)"]);
+        assert!(num_todos.is_empty());
+    }
 }

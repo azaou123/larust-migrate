@@ -83,8 +83,25 @@ pub fn analyze_project(root: impl AsRef<Path>) -> Result<LaravelProject, Analyze
     let migrations = migrations::scan_migrations(root, &mut diagnostics)?;
     let models = models::scan_models(root, &mut diagnostics)?;
     let routes = routes::scan_routes(root, &mut diagnostics)?;
-    let form_requests = requests::scan_form_requests(root, &mut diagnostics)?;
-    let controllers = controllers::scan_controllers(root, &models, &mut diagnostics)?;
+    let mut form_requests = requests::scan_form_requests(root, &mut diagnostics)?;
+    let (controllers, inline_requests) =
+        controllers::scan_controllers(root, &models, &mut diagnostics)?;
+
+    let mut used_req_names: std::collections::BTreeSet<String> =
+        form_requests.iter().map(|r| r.name.clone()).collect();
+    for mut req in inline_requests {
+        let base = req.name.clone();
+        let mut candidate = base.clone();
+        let mut idx = 2;
+        while !used_req_names.insert(candidate.clone()) {
+            candidate = format!("{base}{idx}");
+            idx += 1;
+        }
+        req.name = candidate;
+        form_requests.push(req);
+    }
+    form_requests.sort_by(|a, b| a.name.cmp(&b.name).then(a.file_path.cmp(&b.file_path)));
+
     let blade_views = scan_blade_views(root)?;
 
     if !blade_views.is_empty() {

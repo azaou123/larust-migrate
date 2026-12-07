@@ -167,6 +167,10 @@ pub struct FormRequestDef {
     pub name: String,
     pub file_path: String,
     pub rules: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub controller: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
