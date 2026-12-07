@@ -45,7 +45,8 @@ pub fn scan_migrations(
             diagnostics.push(MigrationDiagnostic {
                 severity: DiagnosticSeverity::Warning,
                 category: "raw_sql".to_string(),
-                message: "DB::raw() call inside migration requires manual review".to_string(),
+                message: "DB::raw() / DB::statement() call inside migration requires manual review"
+                    .to_string(),
                 file_path: rel.clone(),
                 line: Some(line),
             });
@@ -255,6 +256,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
                 precision: None,
                 scale: None,
                 enum_values: vec![],
+                is_change: false,
             },
             ColumnDef {
                 name: "updated_at".to_string(),
@@ -267,6 +269,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
                 precision: None,
                 scale: None,
                 enum_values: vec![],
+                is_change: false,
             },
         ]);
     }
@@ -283,6 +286,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
             precision: None,
             scale: None,
             enum_values: vec![],
+            is_change: false,
         }]);
     }
 
@@ -299,6 +303,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
             precision: None,
             scale: None,
             enum_values: vec![],
+            is_change: false,
         }]);
     }
 
@@ -315,6 +320,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
             precision: None,
             scale: None,
             enum_values: vec![],
+            is_change: false,
         }]);
     }
 
@@ -361,6 +367,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
     let mut nullable = false;
     let mut unique = false;
     let mut constrained = false;
+    let mut is_change = false;
     let mut default_value = None;
     for item in chain.iter().skip(1) {
         match item.method.as_str() {
@@ -380,6 +387,7 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
             "unique" => unique = true,
             "constrained" => constrained = true,
             "unsigned" => unsigned = true,
+            "change" => is_change = true,
             "default" => {
                 if let Some(arg) = item.args.first() {
                     let expr = match arg {
@@ -406,5 +414,50 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
         precision,
         scale,
         enum_values,
+        is_change,
     }])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use mago_database::file::File;
+    use mago_syntax::parser::parse_file;
+
+    use super::*;
+
+    #[test]
+    fn parses_change_modifier_and_ignores_down_method() {
+        let php = r#"<?php
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void {
+        Schema::table('meetings', function (Blueprint $table) {
+            $table->foreignId('cell_id')->nullable()->change();
+        });
+    }
+
+    public function down(): void {
+        Schema::table('meetings', function (Blueprint $table) {
+            $table->foreignId('cell_id')->nullable(false)->change();
+        });
+    }
+};
+"#;
+        let arena = mago_allocator::LocalArena::new();
+        let file = File::ephemeral(Cow::Borrowed(b"mig.php"), Cow::Borrowed(php.as_bytes()));
+        let program = parse_file(&arena, &file);
+        let ops = extract_migration_operations(program);
+
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, SchemaOpKind::Alter);
+        assert_eq!(ops[0].table_name, "meetings");
+        assert_eq!(ops[0].columns.len(), 1);
+        assert!(ops[0].columns[0].nullable);
+        assert!(ops[0].columns[0].is_change);
+    }
 }

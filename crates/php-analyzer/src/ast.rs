@@ -162,7 +162,7 @@ pub fn extract_kv_string_map(expr: &Expression<'_>) -> Option<BTreeMap<String, S
     Some(out)
 }
 
-/// Checks if a `StaticMethodCall` is `DB::raw(...)` (or `\Illuminate\Support\Facades\DB::raw(...)`).
+/// Checks if a `StaticMethodCall` is `DB::raw(...)` or `DB::statement(...)`.
 pub fn is_db_raw_call(call: &StaticMethodCall<'_>) -> bool {
     let Some(class_name) = expr_to_class_name(call.class) else {
         return false;
@@ -170,7 +170,7 @@ pub fn is_db_raw_call(call: &StaticMethodCall<'_>) -> bool {
     let Some(method_name) = member_selector_name(&call.method) else {
         return false;
     };
-    class_name == "DB" && method_name == "raw"
+    class_name == "DB" && (method_name == "raw" || method_name == "statement")
 }
 
 /// Collects 1-based line numbers of every `DB::raw(...)` call inside a parsed PHP program.

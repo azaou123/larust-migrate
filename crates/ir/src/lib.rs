@@ -119,6 +119,8 @@ pub struct ColumnDef {
     pub scale: Option<u32>,
     #[serde(default)]
     pub enum_values: Vec<String>,
+    #[serde(default)]
+    pub is_change: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -234,6 +236,7 @@ mod tests {
                     precision: None,
                     scale: None,
                     enum_values: vec![],
+                    is_change: false,
                 }],
                 has_raw_sql: false,
                 operations: vec![],

@@ -223,7 +223,10 @@ fn append_modifiers(chain: &mut String, col: &ColumnDef, is_int: bool) {
         };
         chain.push_str(&format!(".default({formatted_default})"));
     }
-    if col.constrained {
+    if col.is_change {
+        chain.push_str(".change()");
+    }
+    if col.constrained && !col.is_change {
         chain.push_str(".constrained()");
     }
 }
@@ -247,6 +250,7 @@ mod tests {
             precision: None,
             scale: None,
             enum_values: vec![],
+            is_change: false,
         };
         assert_eq!(
             render_column(&big),
@@ -264,10 +268,29 @@ mod tests {
             precision: None,
             scale: None,
             enum_values: vec![],
+            is_change: false,
         };
         assert_eq!(
             render_column(&fk),
             r#"table.foreign_id("cell_id").nullable().constrained();"#
+        );
+
+        let changed = ColumnDef {
+            name: "cell_id".to_string(),
+            column_type: "foreignId".to_string(),
+            nullable: true,
+            unique: false,
+            constrained: false,
+            default_value: None,
+            unsigned: false,
+            precision: None,
+            scale: None,
+            enum_values: vec![],
+            is_change: true,
+        };
+        assert_eq!(
+            render_column(&changed),
+            r#"table.foreign_id("cell_id").nullable().change();"#
         );
     }
 }
