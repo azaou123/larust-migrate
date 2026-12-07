@@ -1,0 +1,218 @@
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use larust_migrate_ir::{DiagnosticSeverity, LaravelProject, PackageMappingStatus};
+
+use crate::naming::to_kebab_case;
+use crate::{GenerateOptions, MigrationPhase};
+
+pub fn scaffold_files(
+    project: &LaravelProject,
+    options: &GenerateOptions,
+    has_web_routes: bool,
+    has_api_routes: bool,
+) -> Vec<(PathBuf, String)> {
+    let include_data = options.phases.contains(&MigrationPhase::Data);
+    let include_http = options.phases.contains(&MigrationPhase::Http);
+    let has_migrations = include_data && !project.migrations.is_empty();
+
+    vec![
+        (
+            PathBuf::from("Cargo.toml"),
+            render_cargo_toml(project, options),
+        ),
+        (
+            PathBuf::from("build.rs"),
+            "fn main() {\n    println!(\"cargo::rerun-if-changed=database/migrations\");\n}\n"
+                .to_string(),
+        ),
+        (
+            PathBuf::from("src/lib.rs"),
+            render_lib_rs(include_data, include_http),
+        ),
+        (
+            PathBuf::from("src/app.rs"),
+            render_app_rs(has_migrations, has_web_routes, has_api_routes),
+        ),
+        (
+            PathBuf::from("src/main.rs"),
+            "use std::process::ExitCode;\n\nfn main() -> ExitCode {\n    app::app::configure().run()\n}\n"
+                .to_string(),
+        ),
+        (
+            PathBuf::from("MIGRATION_REPORT.md"),
+            render_migration_report(project),
+        ),
+    ]
+}
+
+fn render_cargo_toml(project: &LaravelProject, options: &GenerateOptions) -> String {
+    let raw_name = project
+        .name
+        .as_deref()
+        .and_then(|n| n.rsplit('/').next())
+        .unwrap_or("laravel-rust-app");
+    let pkg_name = {
+        let kebab = to_kebab_case(raw_name);
+        if kebab.is_empty() {
+            "laravel-rust-app".to_string()
+        } else {
+            kebab
+        }
+    };
+
+    let db_feature = options.db_driver.feature_name();
+
+    format!(
+        r#"[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "app"
+path = "src/lib.rs"
+
+[dependencies]
+laravel = {{ package = "laravel-rust", version = "0.2.0", features = ["{db_feature}"] }}
+serde = {{ version = "1", features = ["derive"] }}
+"#
+    )
+}
+
+fn render_lib_rs(include_data: bool, include_http: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "pub mod app;");
+    if include_http {
+        let _ = writeln!(out, "pub mod http;");
+    }
+    if include_data {
+        let _ = writeln!(out, "pub mod models;");
+    }
+    if include_http {
+        let _ = writeln!(out, "pub mod routes;");
+    }
+    out
+}
+
+fn render_app_rs(has_migrations: bool, has_web_routes: bool, has_api_routes: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "use laravel::Application;");
+    let _ = writeln!(out, "use laravel::foundation::ApplicationBuilder;");
+    let _ = writeln!(out);
+    if has_migrations {
+        let _ = writeln!(
+            out,
+            "laravel::db::migrations!(fn migrations = \"database/migrations\");"
+        );
+        let _ = writeln!(out);
+    }
+    if has_web_routes || has_api_routes {
+        let _ = writeln!(out, "use crate::routes;");
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "pub fn configure() -> ApplicationBuilder {{");
+    let _ = writeln!(out, "    Application::configure()");
+    if has_migrations {
+        let _ = writeln!(out, "        .with_migrations(migrations())");
+    }
+    if has_web_routes || has_api_routes {
+        let _ = writeln!(out, "        .with_routing(|routing, _| {{");
+        let _ = writeln!(out, "            routing");
+        match (has_web_routes, has_api_routes) {
+            (true, true) => {
+                let _ = writeln!(out, "                .web(routes::web::routes)");
+                let _ = writeln!(out, "                .api(routes::api::routes);");
+            }
+            (true, false) => {
+                let _ = writeln!(out, "                .web(routes::web::routes);");
+            }
+            (false, true) => {
+                let _ = writeln!(out, "                .api(routes::api::routes);");
+            }
+            (false, false) => {}
+        }
+        let _ = writeln!(out, "        }})");
+    }
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn render_migration_report(project: &LaravelProject) -> String {
+    let summary = project.readiness_summary();
+    let name = project.name.as_deref().unwrap_or("<unnamed>");
+    let mut out = String::new();
+    let _ = writeln!(out, "# Migration Report: `{name}`");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- **Readiness Score:** {}%", summary.score_percent);
+    let _ = writeln!(out, "- **Migrations:** {}", summary.migrations_count);
+    let _ = writeln!(out, "- **Models:** {}", summary.models_count);
+    let _ = writeln!(out, "- **Routes:** {}", summary.routes_count);
+    let _ = writeln!(out, "- **FormRequests:** {}", summary.form_requests_count);
+    let _ = writeln!(out, "- **Controllers:** {}", summary.controllers_count);
+    let _ = writeln!(out, "- **Blade Views:** {}", summary.blade_views_count);
+
+    if !project.packages.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Composer Package Mappings");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Composer Package | Scope | Status | Target / Feature | Notes |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
+        for pkg in &project.packages {
+            let scope = if pkg.dev { "dev" } else { "prod" };
+            if let Some(rec) = &pkg.recommendation {
+                let status = match rec.status {
+                    PackageMappingStatus::Builtin => "builtin",
+                    PackageMappingStatus::Crate => "crate",
+                    PackageMappingStatus::Guided => "guided",
+                    PackageMappingStatus::Manual => "manual",
+                    PackageMappingStatus::Unmapped => "unmapped",
+                };
+                let target = match (rec.target.as_deref(), rec.feature.as_deref()) {
+                    (Some(t), Some(f)) => format!("`{t}` (`{f}`)"),
+                    (Some(t), None) => format!("`{t}`"),
+                    (None, _) => "—".to_string(),
+                };
+                let notes = rec.notes.as_deref().unwrap_or("—");
+                let _ = writeln!(
+                    out,
+                    "| `{}` ({}) | {scope} | {status} | {target} | {notes} |",
+                    pkg.name, pkg.version_constraint
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "| `{}` ({}) | {scope} | unmapped | — | — |",
+                    pkg.name, pkg.version_constraint
+                );
+            }
+        }
+    }
+
+    if !project.diagnostics.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Diagnostics & Action Items");
+        let _ = writeln!(out);
+        for d in &project.diagnostics {
+            let sev = match d.severity {
+                DiagnosticSeverity::Info => "INFO",
+                DiagnosticSeverity::Warning => "WARN",
+                DiagnosticSeverity::Blocker => "BLOCKER",
+            };
+            let loc = match d.line {
+                Some(l) => format!("{}:{l}", d.file_path),
+                None => d.file_path.clone(),
+            };
+            let _ = writeln!(
+                out,
+                "- **[{sev}]** (`{}`) `{loc}`: {}",
+                d.category, d.message
+            );
+        }
+    }
+
+    out
+}

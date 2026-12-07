@@ -1,0 +1,18 @@
+[package]
+name = "larust-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "larust-migrate"
+path = "src/main.rs"
+
+[dependencies]
+larust-migrate-ir.workspace = true
+larust-migrate-php-analyzer.workspace = true
+larust-migrate-codegen-laravel-rust.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+schemars.workspace = true

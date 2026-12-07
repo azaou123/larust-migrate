@@ -1,0 +1,318 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use larust_migrate_codegen_laravel_rust::{
+    DatabaseDriver, GenerateOptions, MigrationPhase, generate_laravel_rust,
+};
+use larust_migrate_ir::{DiagnosticSeverity, LaravelProject, PackageMappingStatus};
+use larust_migrate_php_analyzer::analyze_project;
+
+#[derive(Parser)]
+#[command(
+    name = "larust-migrate",
+    version,
+    about = "Analyze and migrate Laravel (PHP) applications to Laravel Rust"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Analyze a Laravel PHP project and generate a Migration Readiness Report
+    Analyze {
+        /// Path to the Laravel PHP project root
+        path: PathBuf,
+
+        /// Write the Semantic IR JSON to a file
+        #[arg(long, value_name = "FILE")]
+        emit_ir: Option<PathBuf>,
+
+        /// Print the Semantic IR JSON to stdout instead of the human-readable report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print the JSON Schema for the Laravel Semantic IR
+    Schema,
+
+    /// Migrate a Laravel PHP project to a Laravel Rust workspace
+    Migrate {
+        /// Path to the Laravel PHP project root
+        path: PathBuf,
+
+        /// Output directory for the generated Laravel Rust project
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+
+        /// Comma-separated migration phases to generate (data, http)
+        #[arg(long, value_delimiter = ',', default_values_t = [PhaseArg::Data, PhaseArg::Http])]
+        phases: Vec<PhaseArg>,
+
+        /// Target database driver feature for Cargo.toml
+        #[arg(long, default_value_t = DbArg::Sqlite)]
+        db: DbArg,
+
+        /// Allow writing into a non-empty output directory
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum PhaseArg {
+    Data,
+    Http,
+}
+
+impl std::fmt::Display for PhaseArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            PhaseArg::Data => "data",
+            PhaseArg::Http => "http",
+        };
+        f.write_str(s)
+    }
+}
+
+impl From<PhaseArg> for MigrationPhase {
+    fn from(value: PhaseArg) -> Self {
+        match value {
+            PhaseArg::Data => MigrationPhase::Data,
+            PhaseArg::Http => MigrationPhase::Http,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum DbArg {
+    Sqlite,
+    Postgres,
+    Mysql,
+}
+
+impl std::fmt::Display for DbArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            DbArg::Sqlite => "sqlite",
+            DbArg::Postgres => "postgres",
+            DbArg::Mysql => "mysql",
+        };
+        f.write_str(s)
+    }
+}
+
+impl From<DbArg> for DatabaseDriver {
+    fn from(value: DbArg) -> Self {
+        match value {
+            DbArg::Sqlite => DatabaseDriver::Sqlite,
+            DbArg::Postgres => DatabaseDriver::Postgres,
+            DbArg::Mysql => DatabaseDriver::Mysql,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Analyze {
+            path,
+            emit_ir,
+            json,
+        } => run_analyze(path, emit_ir, json),
+        Commands::Schema => run_schema(),
+        Commands::Migrate {
+            path,
+            out,
+            phases,
+            db,
+            force,
+        } => run_migrate(path, out, phases, db, force),
+    }
+}
+
+fn run_migrate(
+    path: PathBuf,
+    out: PathBuf,
+    phases: Vec<PhaseArg>,
+    db: DbArg,
+    force: bool,
+) -> ExitCode {
+    let project = match analyze_project(&path) {
+        Ok(project) => project,
+        Err(err) => {
+            eprintln!("error analyzing {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let options = GenerateOptions {
+        phases: phases.into_iter().map(Into::into).collect(),
+        db_driver: db.into(),
+    };
+
+    let generated = match generate_laravel_rust(&project, &options) {
+        Ok(gen_proj) => gen_proj,
+        Err(err) => {
+            eprintln!("error generating Laravel Rust project: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = generated.write_to_dir(&out, force) {
+        eprintln!("error writing output directory {}: {err}", out.display());
+        return ExitCode::FAILURE;
+    }
+
+    let summary = project.readiness_summary();
+    println!(
+        "Generated Laravel Rust project ({} files) at {}",
+        generated.files.len(),
+        out.display()
+    );
+    println!("Readiness Score : {}%", summary.score_percent);
+    for file in generated.files.keys() {
+        println!("  + {}", file.display());
+    }
+    println!();
+    println!("Next steps:");
+    println!("  cd {}", out.display());
+    println!("  cargo check");
+
+    ExitCode::SUCCESS
+}
+
+fn run_analyze(path: PathBuf, emit_ir: Option<PathBuf>, json: bool) -> ExitCode {
+    let project = match analyze_project(&path) {
+        Ok(project) => project,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(ir_path) = &emit_ir {
+        match serde_json::to_string_pretty(&project) {
+            Ok(serialized) => {
+                if let Err(err) = std::fs::write(ir_path, serialized) {
+                    eprintln!("error writing IR to {}: {err}", ir_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(err) => {
+                eprintln!("error serializing IR: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if json {
+        match serde_json::to_string_pretty(&project) {
+            Ok(serialized) => println!("{serialized}"),
+            Err(err) => {
+                eprintln!("error serializing IR: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    print_report(&project, emit_ir.as_deref());
+    ExitCode::SUCCESS
+}
+
+fn run_schema() -> ExitCode {
+    let schema = schemars::schema_for!(LaravelProject);
+    match serde_json::to_string_pretty(&schema) {
+        Ok(serialized) => {
+            println!("{serialized}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error serializing JSON schema: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_report(project: &LaravelProject, emit_ir: Option<&std::path::Path>) {
+    let summary = project.readiness_summary();
+    let title = project
+        .name
+        .as_deref()
+        .unwrap_or("<unnamed laravel project>");
+    let php_ver = project.php_version.as_deref().unwrap_or("unknown");
+    let laravel_ver = project.laravel_version.as_deref().unwrap_or("unknown");
+
+    println!("Laravel -> Laravel Rust Readiness Report");
+    println!("========================================");
+    println!("Project          : {title}");
+    println!("Root             : {}", project.root_path);
+    println!("PHP / Laravel    : {php_ver} / {laravel_ver}");
+    println!("Readiness Score  : {}%", summary.score_percent);
+    println!();
+    println!("Discovered Surface:");
+    println!("  - Migrations    : {}", summary.migrations_count);
+    println!("  - Models        : {}", summary.models_count);
+    println!("  - Routes        : {}", summary.routes_count);
+    println!("  - FormRequests  : {}", summary.form_requests_count);
+    println!("  - Controllers   : {}", summary.controllers_count);
+    println!("  - Blade Views   : {}", summary.blade_views_count);
+
+    if !project.packages.is_empty() {
+        println!();
+        println!("Composer Packages ({}):", project.packages.len());
+        for pkg in &project.packages {
+            let scope = if pkg.dev { "dev" } else { "prod" };
+            let mapping = match &pkg.recommendation {
+                Some(rec) => {
+                    let status = match rec.status {
+                        PackageMappingStatus::Builtin => "builtin",
+                        PackageMappingStatus::Crate => "crate",
+                        PackageMappingStatus::Guided => "guided",
+                        PackageMappingStatus::Manual => "manual",
+                        PackageMappingStatus::Unmapped => "unmapped",
+                    };
+                    let target = rec.target.as_deref().unwrap_or("-");
+                    match rec.feature.as_deref() {
+                        Some(feat) => format!(" -> [{status}] {target} (feature: {feat})"),
+                        None => format!(" -> [{status}] {target}"),
+                    }
+                }
+                None => String::new(),
+            };
+            println!(
+                "  - {} ({}, {}){mapping}",
+                pkg.name, pkg.version_constraint, scope
+            );
+        }
+    }
+
+    if !project.diagnostics.is_empty() {
+        println!();
+        println!(
+            "Diagnostics ({} warnings, {} blockers):",
+            summary.warnings_count, summary.blockers_count
+        );
+        for diag in &project.diagnostics {
+            let tag = match diag.severity {
+                DiagnosticSeverity::Info => "INFO",
+                DiagnosticSeverity::Warning => "WARN",
+                DiagnosticSeverity::Blocker => "BLOCKER",
+            };
+            let loc = match diag.line {
+                Some(line) => format!("{}:{line}", diag.file_path),
+                None => diag.file_path.clone(),
+            };
+            println!("  [{tag}] ({}) {loc} - {}", diag.category, diag.message);
+        }
+    }
+
+    if let Some(ir_path) = emit_ir {
+        println!();
+        println!("Exported Semantic IR -> {}", ir_path.display());
+    }
+}

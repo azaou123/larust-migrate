@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ir",
+    "crates/package-registry",
+    "crates/php-analyzer",
+    "crates/codegen-laravel-rust",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["larust-migrate contributors"]
+
+[workspace.dependencies]
+larust-migrate-ir = { path = "crates/ir" }
+larust-migrate-package-registry = { path = "crates/package-registry" }
+larust-migrate-php-analyzer = { path = "crates/php-analyzer" }
+larust-migrate-codegen-laravel-rust = { path = "crates/codegen-laravel-rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+thiserror = "2"
+toml = "1"
+walkdir = "2"
+clap = { version = "4", features = ["derive"] }
+mago-allocator = "1.65.1"
+mago-database = "1.65.1"
+mago-span = "1.65.1"
+mago-syntax = "1.65.1"
+insta = { version = "1", features = ["json"] }

@@ -1,0 +1,109 @@
+# Curated Composer -> Laravel Rust package mappings.
+# Community PRs adding or refining entries are welcome!
+
+[[packages]]
+composer = "laravel/framework"
+status = "builtin"
+target = "laravel-rust"
+notes = "Core routing, validation, models, migrations, queues, and scheduler map natively to laravel-rust."
+
+[[packages]]
+composer = "laravel/sanctum"
+status = "builtin"
+target = "laravel-rust"
+notes = "Use laravel::auth API token and session guards."
+
+[[packages]]
+composer = "laravel/horizon"
+status = "builtin"
+target = "laravel-rust"
+feature = "redis"
+notes = "Redis-backed queue workers and monitoring via laravel::queue with the redis feature."
+
+[[packages]]
+composer = "laravel/reverb"
+status = "builtin"
+target = "laravel-rust"
+feature = "reverb"
+notes = "Native WebSocket broadcasting server via laravel-rust's reverb feature."
+
+[[packages]]
+composer = "laravel/scout"
+status = "builtin"
+target = "laravel-rust"
+feature = "search"
+notes = "Full-text model search via laravel::search."
+
+[[packages]]
+composer = "laravel/pennant"
+status = "builtin"
+target = "laravel-rust"
+notes = "Feature flags via laravel::feature."
+
+[[packages]]
+composer = "inertiajs/inertia-laravel"
+status = "builtin"
+target = "laravel-rust"
+feature = "inertia"
+notes = "Inertia.js SSR & React/Vue/Svelte integration is enabled by default in laravel-rust."
+
+[[packages]]
+composer = "laravel/cashier"
+status = "guided"
+target = "async-stripe"
+notes = "Use async-stripe or Stripe webhooks combined with laravel::workflow for durable billing flows."
+
+[[packages]]
+composer = "spatie/laravel-permission"
+status = "guided"
+target = "laravel::auth"
+notes = "Model roles/permissions via typed Rust enums, database tables, and Laravel Rust gates/middleware."
+
+[[packages]]
+composer = "spatie/laravel-data"
+status = "builtin"
+target = "laravel::input"
+notes = "Replace Data DTOs with #[laravel::input] + serde::Serialize/Deserialize structs."
+
+[[packages]]
+composer = "spatie/laravel-medialibrary"
+status = "guided"
+target = "laravel::storage"
+feature = "s3"
+notes = "Use laravel-rust filesystem disks (local or s3) paired with a Media model."
+
+[[packages]]
+composer = "stancl/tenancy"
+status = "crate"
+target = "laravel-tenancy-rs"
+notes = "Community multi-tenancy crate designed specifically for laravel-rust."
+
+[[packages]]
+composer = "staudenmeir/eloquent-has-many-deep"
+status = "crate"
+target = "laravel-has-many-deep-rs"
+notes = "Community crate porting deep relationships across intermediate tables for laravel-rust models."
+
+[[packages]]
+composer = "kirschbaum-development/eloquent-power-joins"
+status = "crate"
+target = "laravel-power-joins"
+notes = "Community crate for joining and ordering by laravel-rust model relations."
+
+[[packages]]
+composer = "pestphp/pest"
+status = "builtin"
+target = "laravel::testing"
+notes = "Replace Pest HTTP/feature tests with #[laravel::test] async integration tests."
+
+[[packages]]
+composer = "phpunit/phpunit"
+status = "builtin"
+target = "laravel::testing"
+notes = "Replace PHPUnit tests with cargo test and #[laravel::test]."
+
+[[packages]]
+composer = "barryvdh/laravel-dompdf"
+status = "manual"
+target = "typst / headless-chrome"
+notes = "No 1:1 Rust drop-in for Dompdf HTML-to-PDF; consider Typst or headless Chromium."

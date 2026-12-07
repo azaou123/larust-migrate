@@ -1,0 +1,13 @@
+{
+  "name": "acme/mini-blog",
+  "type": "project",
+  "require": {
+    "php": "^8.2",
+    "laravel/framework": "^11.0",
+    "laravel/sanctum": "^4.0",
+    "spatie/laravel-permission": "^6.0"
+  },
+  "require-dev": {
+    "pestphp/pest": "^3.0"
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "larust-migrate-php-analyzer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+larust-migrate-ir.workspace = true
+larust-migrate-package-registry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+mago-allocator.workspace = true
+mago-database.workspace = true
+mago-span.workspace = true
+mago-syntax.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

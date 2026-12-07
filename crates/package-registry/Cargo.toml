@@ -1,0 +1,12 @@
+[package]
+name = "larust-migrate-package-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+larust-migrate-ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
