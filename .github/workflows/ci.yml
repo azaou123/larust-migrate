@@ -30,5 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo run -p larust-migrate -- analyze fixtures/mini-blog
+      - run: cargo run -p larust-migrate -- schema > /dev/null
+      - run: cargo run -p larust-migrate -- proxy fixtures/mini-blog --format caddy
       - run: cargo run -p larust-migrate -- migrate fixtures/mini-blog --out /tmp/mini-blog-rs --force
       - run: cargo check --manifest-path /tmp/mini-blog-rs/Cargo.toml

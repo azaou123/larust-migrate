@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "larust-migrate-ai-bridge",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate-ai-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "larust-migrate-ir",
  "serde",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate-codegen-laravel-rust"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "larust-migrate-ir",
  "larust-migrate-php-analyzer",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars",
  "serde",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate-package-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "larust-migrate-ir",
  "serde",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate-php-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insta",
  "larust-migrate-ir",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "larust-migrate-verifier"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "larust-migrate-ir",
  "serde",

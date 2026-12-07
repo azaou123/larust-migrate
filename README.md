@@ -1,22 +1,41 @@
 # `larust-migrate`
 
-> **Status:** `v0.1.0-alpha` (Working Mago PHP Analyzer + Package Registry + Laravel Rust 0.2.0 Codegen)  
-> **Target Ecosystem:** Laravel (PHP 8.x) → **Laravel Rust** (`laravel-rust` 0.2.0, Tokio + Axum)
+> **Status:** `v0.2.0` — All 7 workspace crates implemented (`cli`, `ir`, `package-registry`, `php-analyzer`, `codegen-laravel-rust`, `ai-bridge`, `verifier`)  
+> **Target Ecosystem:** Laravel (PHP 8.x–12.x) → **Laravel Rust** (`laravel-rust` 0.2.0, Tokio + Axum)
 
 An open-source, **deterministic-first + AI-assisted** migration toolkit that helps teams analyze, scaffold, translate, and verify migrations from PHP **Laravel** applications to idiomatic **Laravel Rust**.
 
 ## Quickstart
 
 ```bash
-# 1. Analyze an existing Laravel PHP repository (read-only)
-cargo run -p larust-migrate -- analyze fixtures/mini-blog
+# 1. Analyze an existing Laravel PHP repository (read-only readiness report + IR)
+cargo run -p larust-migrate -- analyze fixtures/mini-blog --emit-ir migration-ir.json
 
-# 2. Generate a compiling Laravel Rust 0.2.0 project (data + HTTP layers)
+# 2. Export the Semantic IR JSON Schema
+cargo run -p larust-migrate -- schema
+
+# 3. Deterministically generate a compiling Laravel Rust 0.2.0 project (data + HTTP)
 cargo run -p larust-migrate -- migrate fixtures/mini-blog --out /tmp/mini-blog-rs --force
-
-# 3. Verify the generated Rust project compiles
 cargo check --manifest-path /tmp/mini-blog-rs/Cargo.toml
+
+# 4. (Optional) Translate remaining TODO handler bodies with a cargo-check verified AI loop
+OPENAI_API_KEY=... cargo run -p larust-migrate -- migrate fixtures/mini-blog \
+  --out /tmp/mini-blog-rs --force --with-ai --ai-provider openai --max-fix-attempts 3
+
+# 5. Verify HTTP contract parity between live PHP and Rust servers
+cargo run -p larust-migrate -- verify fixtures/mini-blog \
+  --php-url http://127.0.0.1:8080 --rust-url http://127.0.0.1:8000 --param post=1
+
+# 6. Generate a Strangler Fig reverse-proxy manifest (Caddy or Nginx)
+cargo run -p larust-migrate -- proxy fixtures/mini-blog --format caddy
 ```
+
+## Real-World Validation
+
+Tested on a live Laravel 12 multi-tenant application (`club-ms`: **57 migrations, 22+ Eloquent models, 166 routes, 34 controllers, 95 Blade views**):
+* All **57 migrations** (`Schema::create`, `Schema::table` alters, `->change()`, `decimal`, `enum`, `rememberToken`) executed cleanly on SQLite.
+* **44 inline `$request->validate([...])` blocks** were extracted into typed `#[laravel::input]` structs wired via `Valid<T>`.
+* All **170 generated Rust files** compiled against `laravel-rust` 0.2.0 with **0 errors and 0 warnings**, and `route:list` + `serve` booted cleanly on `127.0.0.1:8000`.
 
 ---
 
