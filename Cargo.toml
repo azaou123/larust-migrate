@@ -5,6 +5,7 @@ members = [
     "crates/package-registry",
     "crates/php-analyzer",
     "crates/codegen-laravel-rust",
+    "crates/ai-bridge",
     "crates/cli",
 ]
 
@@ -19,11 +20,13 @@ larust-migrate-ir = { path = "crates/ir" }
 larust-migrate-package-registry = { path = "crates/package-registry" }
 larust-migrate-php-analyzer = { path = "crates/php-analyzer" }
 larust-migrate-codegen-laravel-rust = { path = "crates/codegen-laravel-rust" }
+larust-migrate-ai-bridge = { path = "crates/ai-bridge" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
 thiserror = "2"
 toml = "1"
+ureq = { version = "3", features = ["json"] }
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 mago-allocator = "1.65.1"

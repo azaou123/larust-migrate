@@ -2,6 +2,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use larust_migrate_ai_bridge::{
+    AiTranslationConfig, AnthropicProvider, LlmProvider, OpenAiCompatibleProvider,
+    translate_project_handlers,
+};
 use larust_migrate_codegen_laravel_rust::{
     DatabaseDriver, GenerateOptions, MigrationPhase, generate_laravel_rust,
 };
@@ -58,7 +62,45 @@ enum Commands {
         /// Allow writing into a non-empty output directory
         #[arg(long)]
         force: bool,
+
+        /// Opt-in compiler-verified AI translation for TODO controller bodies
+        #[arg(long)]
+        with_ai: bool,
+
+        /// AI provider when --with-ai is enabled
+        #[arg(long, default_value_t = AiProviderArg::Openai)]
+        ai_provider: AiProviderArg,
+
+        /// AI model name override
+        #[arg(long)]
+        ai_model: Option<String>,
+
+        /// Custom OpenAI-compatible base URL (e.g. for Ollama or proxy endpoints)
+        #[arg(long)]
+        ai_base_url: Option<String>,
+
+        /// Maximum cargo check self-healing attempts per file when --with-ai is enabled
+        #[arg(long, default_value_t = 3)]
+        max_fix_attempts: usize,
     },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum AiProviderArg {
+    Openai,
+    Anthropic,
+    Ollama,
+}
+
+impl std::fmt::Display for AiProviderArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            AiProviderArg::Openai => "openai",
+            AiProviderArg::Anthropic => "anthropic",
+            AiProviderArg::Ollama => "ollama",
+        };
+        f.write_str(s)
+    }
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -130,16 +172,38 @@ fn main() -> ExitCode {
             phases,
             db,
             force,
-        } => run_migrate(path, out, phases, db, force),
+            with_ai,
+            ai_provider,
+            ai_model,
+            ai_base_url,
+            max_fix_attempts,
+        } => run_migrate(
+            path,
+            out,
+            phases,
+            db,
+            force,
+            with_ai,
+            ai_provider,
+            ai_model,
+            ai_base_url,
+            max_fix_attempts,
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_migrate(
     path: PathBuf,
     out: PathBuf,
     phases: Vec<PhaseArg>,
     db: DbArg,
     force: bool,
+    with_ai: bool,
+    ai_provider: AiProviderArg,
+    ai_model: Option<String>,
+    ai_base_url: Option<String>,
+    max_fix_attempts: usize,
 ) -> ExitCode {
     let project = match analyze_project(&path) {
         Ok(project) => project,
@@ -177,12 +241,87 @@ fn run_migrate(
     for file in generated.files.keys() {
         println!("  + {}", file.display());
     }
+
+    if with_ai {
+        let provider: Box<dyn LlmProvider> =
+            match build_ai_provider(ai_provider, ai_model, ai_base_url) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error configuring AI provider: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        println!();
+        println!(
+            "Running opt-in AI Logic Bridge ({}, max {} attempts/file)...",
+            provider.name(),
+            max_fix_attempts.max(1)
+        );
+        match translate_project_handlers(
+            &out,
+            &project,
+            provider.as_ref(),
+            &AiTranslationConfig { max_fix_attempts },
+        ) {
+            Ok(report) => {
+                println!(
+                    "AI translation finished: {} succeeded, {} rolled back ({} total cargo check attempts)",
+                    report.translated_files, report.rolled_back_files, report.total_attempts
+                );
+            }
+            Err(err) => {
+                eprintln!("error during AI translation: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     println!();
     println!("Next steps:");
     println!("  cd {}", out.display());
     println!("  cargo check");
 
     ExitCode::SUCCESS
+}
+
+fn build_ai_provider(
+    provider: AiProviderArg,
+    model: Option<String>,
+    base_url: Option<String>,
+) -> Result<Box<dyn LlmProvider>, String> {
+    match provider {
+        AiProviderArg::Openai => {
+            let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| {
+                "OPENAI_API_KEY environment variable is required for openai".to_string()
+            })?;
+            let mut p = OpenAiCompatibleProvider::openai(
+                api_key,
+                model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            );
+            if let Some(url) = base_url {
+                p.base_url = url;
+            }
+            Ok(Box::new(p))
+        }
+        AiProviderArg::Anthropic => {
+            let api_key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
+                "ANTHROPIC_API_KEY environment variable is required for anthropic".to_string()
+            })?;
+            Ok(Box::new(AnthropicProvider::new(
+                api_key,
+                model.unwrap_or_else(|| "claude-sonnet-4-20250514".to_string()),
+            )))
+        }
+        AiProviderArg::Ollama => {
+            let mut p = OpenAiCompatibleProvider::ollama(
+                model.unwrap_or_else(|| "qwen2.5-coder:14b".to_string()),
+            );
+            if let Some(url) = base_url {
+                p.base_url = url;
+            }
+            Ok(Box::new(p))
+        }
+    }
 }
 
 fn run_analyze(path: PathBuf, emit_ir: Option<PathBuf>, json: bool) -> ExitCode {
