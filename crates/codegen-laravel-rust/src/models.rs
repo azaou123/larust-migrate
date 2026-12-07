@@ -1,12 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use larust_migrate_ir::{ColumnDef, EloquentModel, LaravelProject, ModelRelation, RelationKind};
+use larust_migrate_ir::{
+    ColumnDef, EloquentModel, LaravelProject, ModelRelation, RelationKind, SchemaOperation,
+};
 
 use crate::naming::{naive_pluralize, sanitize_ident, to_snake_case};
 
 pub fn generate_models(project: &LaravelProject) -> Vec<(PathBuf, String)> {
+    let table_columns = collect_table_columns(project);
     let mut files = Vec::new();
     let mut mod_rs = String::new();
 
@@ -16,7 +19,7 @@ pub fn generate_models(project: &LaravelProject) -> Vec<(PathBuf, String)> {
         let _ = writeln!(mod_rs, "pub use {mod_name}::{};", model.name);
         files.push((
             PathBuf::from(format!("src/models/{mod_name}.rs")),
-            render_model(model, project),
+            render_model(model, project, &table_columns),
         ));
     }
 
@@ -28,46 +31,100 @@ pub fn generate_models(project: &LaravelProject) -> Vec<(PathBuf, String)> {
     files
 }
 
-fn render_model(model: &EloquentModel, project: &LaravelProject) -> String {
-    let expected_table = model
+fn collect_table_columns(project: &LaravelProject) -> BTreeMap<String, Vec<ColumnDef>> {
+    let mut tables: BTreeMap<String, Vec<ColumnDef>> = BTreeMap::new();
+
+    for mig in &project.migrations {
+        let ops: Vec<SchemaOperation> = if !mig.operations.is_empty() {
+            mig.operations.clone()
+        } else if let Some(table) = &mig.table_name {
+            vec![SchemaOperation {
+                kind: larust_migrate_ir::SchemaOpKind::Create,
+                table_name: table.clone(),
+                columns: mig.columns.clone(),
+            }]
+        } else {
+            vec![]
+        };
+
+        for op in ops {
+            let cols = tables.entry(op.table_name).or_default();
+            for col in op.columns {
+                if let Some(existing) = cols.iter_mut().find(|c| c.name == col.name) {
+                    // Preserve original type if alter re-specified; update nullable/default/unique.
+                    existing.nullable = col.nullable;
+                    if col.default_value.is_some() {
+                        existing.default_value = col.default_value.clone();
+                    }
+                    if col.unique {
+                        existing.unique = true;
+                    }
+                    if col.constrained {
+                        existing.constrained = true;
+                    }
+                } else {
+                    cols.push(col);
+                }
+            }
+        }
+    }
+
+    tables
+}
+
+fn expected_table_for_model(model: &EloquentModel) -> String {
+    model
         .table_name
         .clone()
-        .unwrap_or_else(|| naive_pluralize(&to_snake_case(&model.name)));
+        .unwrap_or_else(|| naive_pluralize(&to_snake_case(&model.name)))
+}
 
-    let matching_migration = project
-        .migrations
-        .iter()
-        .find(|m| m.table_name.as_deref() == Some(expected_table.as_str()));
+fn render_model(
+    model: &EloquentModel,
+    project: &LaravelProject,
+    table_columns: &BTreeMap<String, Vec<ColumnDef>>,
+) -> String {
+    let expected_table = expected_table_for_model(model);
+    let migration_cols = table_columns.get(&expected_table).map(Vec::as_slice);
+    let columns = build_model_columns(model, migration_cols);
 
-    let columns = build_model_columns(model, matching_migration.map(|m| m.columns.as_slice()));
-
-    let uses_timestamp = columns.iter().any(|c| c.rust_type.contains("Timestamp"));
     let mut model_imports = BTreeSet::new();
     model_imports.insert("model");
     let mut sibling_models = BTreeSet::new();
+    let mut rendered_relations = Vec::new();
 
     for rel in &model.relations {
-        match rel.kind {
-            RelationKind::BelongsTo => {
-                model_imports.insert("BelongsTo");
+        match plan_relation(model, rel, &columns, project, table_columns) {
+            PlannedRelation::Emit {
+                import_type,
+                target_model,
+                lines,
+            } => {
+                if let Some(imp) = import_type {
+                    model_imports.insert(imp);
+                }
+                if let Some(target) = target_model
+                    && target != model.name
+                {
+                    sibling_models.insert(target);
+                }
+                rendered_relations.extend(lines);
             }
-            RelationKind::HasMany => {
-                model_imports.insert("HasMany");
+            PlannedRelation::Todo(comment) => {
+                rendered_relations.push(comment);
             }
-            RelationKind::HasOne => {
-                model_imports.insert("HasOne");
-            }
-            RelationKind::BelongsToMany => {
-                model_imports.insert("BelongsToMany");
-            }
-            RelationKind::MorphTo | RelationKind::MorphMany | RelationKind::Other => {}
-        }
-        if rel.target_model != model.name
-            && project.models.iter().any(|m| m.name == rel.target_model)
-        {
-            sibling_models.insert(rel.target_model.as_str());
         }
     }
+
+    let uses_timestamp = columns.iter().any(|c| c.rust_type.contains("Timestamp"));
+    let uses_decimal = columns.iter().any(|c| c.rust_type.contains("Decimal"));
+    let uses_civil = columns
+        .iter()
+        .any(|c| c.rust_type.contains("civil::Date") || c.rust_type.contains("civil::Time"));
+    let uses_json_value = columns
+        .iter()
+        .any(|c| c.rust_type.contains("serde_json::Value"));
+    let uses_ip_addr = columns.iter().any(|c| c.rust_type.contains("IpAddr"));
 
     let mut out = String::new();
     let _ = writeln!(out, "// Migrated from: {}", model.file_path);
@@ -78,9 +135,20 @@ fn render_model(model: &EloquentModel, project: &LaravelProject) -> String {
         "use laravel::model::{{{}}};",
         model_import_list.join(", ")
     );
+    if uses_decimal {
+        let _ = writeln!(out, "use laravel::numeric::Decimal;");
+    }
     if uses_timestamp {
         let _ = writeln!(out, "use laravel::time::Timestamp;");
     }
+    if uses_civil {
+        let _ = writeln!(out, "use laravel::time::civil;");
+    }
+    if uses_ip_addr {
+        let _ = writeln!(out, "use std::net::IpAddr;");
+    }
+    let _ = uses_json_value; // Referenced with full path `serde_json::Value`.
+
     if !sibling_models.is_empty() {
         let siblings: Vec<_> = sibling_models.into_iter().collect();
         if siblings.len() == 1 {
@@ -113,10 +181,10 @@ fn render_model(model: &EloquentModel, project: &LaravelProject) -> String {
         let _ = writeln!(out, "    pub {}: {},", col.rust_name, col.rust_type);
     }
 
-    if !model.relations.is_empty() {
+    if !rendered_relations.is_empty() {
         let _ = writeln!(out);
-        for rel in &model.relations {
-            render_relation(&mut out, rel, project);
+        for line in rendered_relations {
+            let _ = writeln!(out, "{line}");
         }
     }
 
@@ -125,8 +193,10 @@ fn render_model(model: &EloquentModel, project: &LaravelProject) -> String {
 }
 
 struct RenderedField {
+    raw_name: String,
     rust_name: String,
     rust_type: String,
+    nullable: bool,
     has_default: bool,
     column_rename: Option<String>,
 }
@@ -139,7 +209,13 @@ fn build_model_columns(
         return cols
             .iter()
             .map(|col| {
-                let rust_name = sanitize_ident(&col.name);
+                let mut rust_name = sanitize_ident(&col.name);
+                if matches!(
+                    rust_name.as_str(),
+                    "query" | "find" | "create" | "update" | "delete" | "all"
+                ) {
+                    rust_name = format!("{rust_name}_col");
+                }
                 let column_rename = (rust_name != col.name).then(|| col.name.clone());
                 let base_type =
                     map_column_rust_type(col, model.casts.get(&col.name).map(String::as_str));
@@ -149,8 +225,10 @@ fn build_model_columns(
                     base_type.to_string()
                 };
                 RenderedField {
+                    raw_name: col.name.clone(),
                     rust_name,
                     rust_type,
+                    nullable: col.nullable,
                     has_default: col.default_value.is_some(),
                     column_rename,
                 }
@@ -158,14 +236,21 @@ fn build_model_columns(
             .collect();
     }
 
-    // Fallback when no matching migration exists in IR: emit `id` + `$fillable`.
+    let mut seen = BTreeSet::new();
     let mut fields = vec![RenderedField {
+        raw_name: "id".to_string(),
         rust_name: "id".to_string(),
         rust_type: "i64".to_string(),
+        nullable: false,
         has_default: false,
         column_rename: None,
     }];
+    seen.insert("id".to_string());
+
     for field in &model.fillable {
+        if !seen.insert(field.clone()) {
+            continue;
+        }
         let rust_name = sanitize_ident(field);
         let column_rename = (rust_name != *field).then(|| field.clone());
         let cast = model.casts.get(field).map(String::as_str);
@@ -173,12 +258,17 @@ fn build_model_columns(
             Some("boolean" | "bool") => "bool",
             Some("integer" | "int") => "i64",
             Some("datetime" | "timestamp") => "Timestamp",
+            Some("date") => "civil::Date",
+            Some("decimal") => "Decimal",
+            Some("array" | "json") => "serde_json::Value",
             _ => "String",
         }
         .to_string();
         fields.push(RenderedField {
+            raw_name: field.clone(),
             rust_name,
             rust_type,
+            nullable: false,
             has_default: false,
             column_rename,
         });
@@ -192,88 +282,127 @@ fn map_column_rust_type(col: &ColumnDef, cast: Option<&str>) -> &'static str {
             "boolean" | "bool" => return "bool",
             "integer" | "int" => return "i64",
             "float" | "double" | "real" => return "f64",
+            "decimal" => return "Decimal",
             "datetime" | "timestamp" | "immutable_datetime" => return "Timestamp",
+            "date" | "immutable_date" => return "civil::Date",
+            "array" | "json" => return "serde_json::Value",
             _ => {}
         }
     }
 
     match col.column_type.as_str() {
-        "bigIncrements" | "foreignId" | "foreign_id" | "bigInteger" | "big_integer"
-        | "unsignedBigInteger" | "integer" | "unsignedInteger" | "smallInteger" | "tinyInteger" => {
-            "i64"
-        }
+        "bigIncrements" | "increments" | "foreignId" | "foreign_id" | "bigInteger"
+        | "big_integer" | "integer" | "mediumInteger" | "medium_integer" | "smallInteger"
+        | "small_integer" | "tinyInteger" | "tiny_integer" | "year" => "i64",
         "boolean" => "bool",
         "float" | "double" => "f64",
-        "timestamp" | "dateTime" | "datetime" => "Timestamp",
+        "decimal" => "Decimal",
+        "timestamp" | "softDeletes" | "dateTime" | "datetime" => "Timestamp",
+        "date" => "civil::Date",
+        "time" => "civil::Time",
+        "json" | "jsonb" => "serde_json::Value",
+        "ipAddress" | "ip_address" => "IpAddr",
         _ => "String",
     }
 }
 
-fn render_relation(out: &mut String, rel: &ModelRelation, project: &LaravelProject) {
-    let field_name = sanitize_ident(&rel.name);
-    let target_exists = project.models.iter().any(|m| m.name == rel.target_model);
+enum PlannedRelation {
+    Emit {
+        import_type: Option<&'static str>,
+        target_model: Option<String>,
+        lines: Vec<String>,
+    },
+    Todo(String),
+}
 
-    if !target_exists {
-        let _ = writeln!(
-            out,
+fn plan_relation(
+    owner: &EloquentModel,
+    rel: &ModelRelation,
+    owner_columns: &[RenderedField],
+    project: &LaravelProject,
+    table_columns: &BTreeMap<String, Vec<ColumnDef>>,
+) -> PlannedRelation {
+    let field_name = sanitize_ident(&rel.name);
+    let Some(target) = project.models.iter().find(|m| m.name == rel.target_model) else {
+        return PlannedRelation::Todo(format!(
             "    // TODO(migrate): target model `{}` for relation `{}` was not found in app/Models",
             rel.target_model, rel.name
-        );
-        return;
-    }
+        ));
+    };
 
     match rel.kind {
         RelationKind::BelongsTo => {
-            if let Some(fk) = &rel.foreign_key {
-                let default_fk = format!("{}_id", to_snake_case(&rel.name));
-                if fk != &default_fk {
-                    let _ = writeln!(out, "    #[belongs_to(foreign_key = {fk:?})]");
-                } else {
-                    let _ = writeln!(out, "    #[belongs_to]");
-                }
+            let expected_fk = rel
+                .foreign_key
+                .clone()
+                .unwrap_or_else(|| format!("{}_id", to_snake_case(&rel.name)));
+            let Some(fk_col) = owner_columns.iter().find(|c| c.raw_name == expected_fk) else {
+                return PlannedRelation::Todo(format!(
+                    "    // TODO(migrate): belongs_to `{}` requires foreign key `{expected_fk}` on `{}`",
+                    rel.name, owner.name
+                ));
+            };
+
+            let default_fk = format!("{}_id", to_snake_case(&rel.name));
+            let attr = if expected_fk != default_fk {
+                format!("    #[belongs_to(foreign_key = {expected_fk:?})]")
             } else {
-                let _ = writeln!(out, "    #[belongs_to]");
-            }
-            let _ = writeln!(
-                out,
-                "    pub {field_name}: BelongsTo<{}>,",
-                rel.target_model
-            );
-        }
-        RelationKind::HasMany => {
-            if let Some(fk) = &rel.foreign_key {
-                let _ = writeln!(out, "    #[has_many(foreign_key = {fk:?})]");
+                "    #[belongs_to]".to_string()
+            };
+            let ty = if fk_col.nullable {
+                format!("BelongsTo<Option<{}>>", rel.target_model)
             } else {
-                let _ = writeln!(out, "    #[has_many]");
+                format!("BelongsTo<{}>", rel.target_model)
+            };
+            PlannedRelation::Emit {
+                import_type: Some("BelongsTo"),
+                target_model: Some(rel.target_model.clone()),
+                lines: vec![attr, format!("    pub {field_name}: {ty},")],
             }
-            let _ = writeln!(out, "    pub {field_name}: HasMany<{}>,", rel.target_model);
         }
-        RelationKind::HasOne => {
-            if let Some(fk) = &rel.foreign_key {
-                let _ = writeln!(out, "    #[has_one(foreign_key = {fk:?})]");
+        RelationKind::HasMany | RelationKind::HasOne => {
+            let expected_fk = rel
+                .foreign_key
+                .clone()
+                .unwrap_or_else(|| format!("{}_id", to_snake_case(&owner.name)));
+            let target_table = expected_table_for_model(target);
+            let target_cols =
+                build_model_columns(target, table_columns.get(&target_table).map(Vec::as_slice));
+            if !target_cols.iter().any(|c| c.raw_name == expected_fk) {
+                return PlannedRelation::Todo(format!(
+                    "    // TODO(migrate): relation `{}` expects `{expected_fk}` on `{}`",
+                    rel.name, rel.target_model
+                ));
+            }
+
+            let is_has_many = rel.kind == RelationKind::HasMany;
+            let default_fk = format!("{}_id", to_snake_case(&owner.name));
+            let macro_name = if is_has_many { "has_many" } else { "has_one" };
+            let attr = if expected_fk != default_fk {
+                format!("    #[{macro_name}(foreign_key = {expected_fk:?})]")
             } else {
-                let _ = writeln!(out, "    #[has_one]");
+                format!("    #[{macro_name}]")
+            };
+            let (import_type, ty) = if is_has_many {
+                ("HasMany", format!("HasMany<{}>", rel.target_model))
+            } else {
+                ("HasOne", format!("HasOne<Option<{}>>", rel.target_model))
+            };
+            PlannedRelation::Emit {
+                import_type: Some(import_type),
+                target_model: Some(rel.target_model.clone()),
+                lines: vec![attr, format!("    pub {field_name}: {ty},")],
             }
-            let _ = writeln!(
-                out,
-                "    pub {field_name}: HasOne<Option<{}>>,",
-                rel.target_model
-            );
         }
-        RelationKind::BelongsToMany => {
-            let _ = writeln!(out, "    #[belongs_to_many]");
-            let _ = writeln!(
-                out,
-                "    pub {field_name}: BelongsToMany<{}>,",
-                rel.target_model
-            );
-        }
+        RelationKind::BelongsToMany => PlannedRelation::Todo(format!(
+            "    // TODO(migrate): verify pivot table for belongs_to_many `{}` -> `{}`",
+            rel.name, rel.target_model
+        )),
         RelationKind::MorphTo | RelationKind::MorphMany | RelationKind::Other => {
-            let _ = writeln!(
-                out,
+            PlannedRelation::Todo(format!(
                 "    // TODO(migrate): polymorphic/custom relation `{}` -> `{}`",
                 rel.name, rel.target_model
-            );
+            ))
         }
     }
 }

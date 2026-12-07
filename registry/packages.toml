@@ -107,3 +107,57 @@ composer = "barryvdh/laravel-dompdf"
 status = "manual"
 target = "typst / headless-chrome"
 notes = "No 1:1 Rust drop-in for Dompdf HTML-to-PDF; consider Typst or headless Chromium."
+
+[[packages]]
+composer = "maatwebsite/excel"
+status = "guided"
+target = "calamine / rust_xlsxwriter"
+notes = "Use calamine for reading Excel/CSV spreadsheets and rust_xlsxwriter for generating .xlsx exports."
+
+[[packages]]
+composer = "laravel/ui"
+status = "guided"
+target = "inertia / minijinja"
+notes = "Replace Laravel UI Bootstrap/Blade auth scaffolding with Inertia.js or MiniJinja templates."
+
+[[packages]]
+composer = "laravel/tinker"
+status = "manual"
+target = "cargo console / tests"
+notes = "Rust binaries are compiled; use #[laravel::test] or custom artisan console commands for ad-hoc tasks."
+
+[[packages]]
+composer = "fakerphp/faker"
+status = "builtin"
+target = "fake"
+notes = "laravel-rust includes the fake crate and model factories for seeding and tests."
+
+[[packages]]
+composer = "laravel/pint"
+status = "builtin"
+target = "rustfmt"
+notes = "Use cargo fmt for opinionated code formatting."
+
+[[packages]]
+composer = "laravel/sail"
+status = "guided"
+target = "docker / compose"
+notes = "Package your compiled Rust binary into a minimal distroless/alpine container."
+
+[[packages]]
+composer = "laravel/pail"
+status = "builtin"
+target = "tracing"
+notes = "laravel-rust uses tracing for structured log streaming."
+
+[[packages]]
+composer = "mockery/mockery"
+status = "guided"
+target = "#[laravel::test]"
+notes = "Prefer integration tests against SQLite/Postgres with #[laravel::test] and trait-based mocks."
+
+[[packages]]
+composer = "nunomaduro/collision"
+status = "builtin"
+target = "cargo test"
+notes = "Cargo test and miette/tracing provide structured CLI diagnostics."

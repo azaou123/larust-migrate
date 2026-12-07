@@ -1,10 +1,10 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use larust_migrate_ir::{DiagnosticSeverity, LaravelProject, PackageMappingStatus};
 
 use crate::naming::to_kebab_case;
-use crate::{GenerateOptions, MigrationPhase};
+use crate::{DatabaseDriver, GenerateOptions, MigrationPhase};
 
 pub fn scaffold_files(
     project: &LaravelProject,
@@ -20,6 +20,10 @@ pub fn scaffold_files(
         (
             PathBuf::from("Cargo.toml"),
             render_cargo_toml(project, options),
+        ),
+        (
+            PathBuf::from(".env.example"),
+            render_env_example(project, options),
         ),
         (
             PathBuf::from("build.rs"),
@@ -46,21 +50,30 @@ pub fn scaffold_files(
     ]
 }
 
-fn render_cargo_toml(project: &LaravelProject, options: &GenerateOptions) -> String {
-    let raw_name = project
+pub(crate) fn resolve_package_name(project: &LaravelProject) -> String {
+    let composer_kebab = project
         .name
         .as_deref()
+        .filter(|n| !n.eq_ignore_ascii_case("laravel/laravel"))
         .and_then(|n| n.rsplit('/').next())
-        .unwrap_or("laravel-rust-app");
-    let pkg_name = {
-        let kebab = to_kebab_case(raw_name);
-        if kebab.is_empty() {
-            "laravel-rust-app".to_string()
-        } else {
-            kebab
-        }
-    };
+        .map(to_kebab_case)
+        .filter(|k| !k.is_empty() && k != "laravel" && k != "app");
 
+    if let Some(name) = composer_kebab {
+        return name;
+    }
+
+    let dir_kebab = Path::new(&project.root_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(to_kebab_case)
+        .filter(|k| !k.is_empty() && k != "laravel" && k != "app");
+
+    dir_kebab.unwrap_or_else(|| "laravel-rust-app".to_string())
+}
+
+fn render_cargo_toml(project: &LaravelProject, options: &GenerateOptions) -> String {
+    let pkg_name = resolve_package_name(project);
     let db_feature = options.db_driver.feature_name();
 
     format!(
@@ -76,6 +89,28 @@ path = "src/lib.rs"
 [dependencies]
 laravel = {{ package = "laravel-rust", version = "0.2.0", features = ["{db_feature}"] }}
 serde = {{ version = "1", features = ["derive"] }}
+serde_json = "1"
+"#
+    )
+}
+
+fn render_env_example(project: &LaravelProject, options: &GenerateOptions) -> String {
+    let app_name = resolve_package_name(project);
+    let (db_conn, db_url) = match options.db_driver {
+        DatabaseDriver::Sqlite => ("sqlite", "sqlite://storage/app/database.sqlite?mode=rwc"),
+        DatabaseDriver::Postgres => ("postgres", "postgres://postgres@127.0.0.1/laravel"),
+        DatabaseDriver::Mysql => ("mysql", "mysql://root@127.0.0.1/laravel"),
+    };
+
+    format!(
+        r#"APP_NAME="{app_name}"
+APP_ENV=local
+APP_DEBUG=true
+APP_URL=http://127.0.0.1:8000
+APP_KEY=
+
+DB_CONNECTION={db_conn}
+DATABASE_URL={db_url}
 "#
     )
 }
@@ -215,4 +250,30 @@ fn render_migration_report(project: &LaravelProject) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use larust_migrate_ir::LaravelProject;
+
+    use super::resolve_package_name;
+
+    #[test]
+    fn resolves_generic_laravel_name_from_root_dir() {
+        let project = LaravelProject {
+            root_path: "/tmp/projects/club-ms".to_string(),
+            name: Some("laravel/laravel".to_string()),
+            php_version: None,
+            laravel_version: None,
+            packages: vec![],
+            migrations: vec![],
+            models: vec![],
+            routes: vec![],
+            form_requests: vec![],
+            controllers: vec![],
+            blade_views: vec![],
+            diagnostics: vec![],
+        };
+        assert_eq!(resolve_package_name(&project), "club-ms");
+    }
 }

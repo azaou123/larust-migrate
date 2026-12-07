@@ -139,6 +139,8 @@ fn parse_route_chain(
 
     let mut is_group = false;
     let mut group_closure: Option<&Block<'_>> = None;
+    let mut only_actions: Option<Vec<String>> = None;
+    let mut except_actions: Vec<String> = Vec::new();
 
     let mut all_calls = Vec::with_capacity(chain.len() + 1);
     all_calls.push((base_method.clone(), base_args.clone()));
@@ -156,6 +158,18 @@ fn parse_route_chain(
             "middleware" => {
                 for arg in args {
                     extract_middleware_arg(arg, &mut scope_middleware);
+                }
+            }
+            "only" => {
+                let mut list = Vec::new();
+                for arg in args {
+                    extract_middleware_arg(arg, &mut list);
+                }
+                only_actions = Some(list);
+            }
+            "except" => {
+                for arg in args {
+                    extract_middleware_arg(arg, &mut except_actions);
                 }
             }
             "group" => {
@@ -196,6 +210,8 @@ fn parse_route_chain(
                 &resource,
                 &controller,
                 include_forms,
+                only_actions.as_deref(),
+                &except_actions,
                 out,
             );
         }
@@ -209,6 +225,7 @@ fn parse_route_chain(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_resource_routes(
     rel_path: &str,
     prefix: &str,
@@ -216,6 +233,8 @@ fn expand_resource_routes(
     resource: &str,
     controller: &str,
     include_forms: bool,
+    only: Option<&[String]>,
+    except: &[String],
     out: &mut Vec<RouteDef>,
 ) {
     let base_uri = join_uri(prefix, resource);
@@ -243,6 +262,14 @@ fn expand_resource_routes(
     }
 
     for (method, uri, action) in specs {
+        if let Some(only_list) = only
+            && !only_list.iter().any(|a| a == action)
+        {
+            continue;
+        }
+        if except.iter().any(|a| a == action) {
+            continue;
+        }
         out.push(RouteDef {
             method: method.to_string(),
             uri,
@@ -413,5 +440,35 @@ Route::prefix('v2')->middleware(['auth:sanctum'])->group(function () {
                 && r.uri == "/v2/comments/{comment}"
                 && r.handler == "CommentController@destroy"
         }));
+    }
+
+    #[test]
+    fn respects_only_and_except_on_resource_routes() {
+        let php = r#"<?php
+use Illuminate\Support\Facades\Route;
+
+Route::resource('documents', DocumentController::class)->only(['index', 'store', 'destroy']);
+Route::resource('treasury', TransactionController::class)->except(['show', 'edit', 'update']);
+"#;
+        let arena = mago_allocator::LocalArena::new();
+        let file = File::ephemeral(
+            Cow::Borrowed(b"routes/web.php"),
+            Cow::Borrowed(php.as_bytes()),
+        );
+        let program = parse_file(&arena, &file);
+        let routes = extract_routes_from_program("routes/web.php", program);
+
+        let doc_routes: Vec<_> = routes
+            .iter()
+            .filter(|r| r.handler.starts_with("DocumentController@"))
+            .collect();
+        assert_eq!(doc_routes.len(), 3);
+
+        let treasury_routes: Vec<_> = routes
+            .iter()
+            .filter(|r| r.handler.starts_with("TransactionController@"))
+            .collect();
+        assert_eq!(treasury_routes.len(), 4);
+        assert!(!treasury_routes.iter().any(|r| r.handler.ends_with("@show")));
     }
 }

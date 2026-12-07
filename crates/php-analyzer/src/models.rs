@@ -27,6 +27,9 @@ pub fn scan_models(
     let mut models = Vec::new();
     for full_path in collect_php_files(&dir)? {
         let rel = relative_path(root, &full_path);
+        if rel.contains("/Scopes/") {
+            continue;
+        }
         let arena = mago_allocator::LocalArena::new();
         let (_file, program) = parse_php_file(&arena, &rel, &full_path)?;
 
@@ -55,6 +58,14 @@ fn extract_models_from_program(rel_path: &str, program: &Program<'_>) -> Vec<Elo
 
     impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for ClassVisitor<'_> {
         fn walk_in_class(&mut self, class: &'ast Class<'arena>, _context: &mut ()) {
+            if let Some(implements) = &class.implements
+                && implements
+                    .types
+                    .iter()
+                    .any(|t| bytes_to_string(t.last_segment()) == "Scope")
+            {
+                return;
+            }
             self.models
                 .push(extract_model_from_class(self.rel_path, class));
         }

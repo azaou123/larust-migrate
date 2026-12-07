@@ -1,12 +1,16 @@
 use std::path::Path;
 
-use larust_migrate_ir::{ColumnDef, DiagnosticSeverity, MigrationDiagnostic, MigrationFile};
-use mago_syntax::cst::{Argument, Call, Expression, Program};
+use larust_migrate_ir::{
+    ColumnDef, DiagnosticSeverity, MigrationDiagnostic, MigrationFile, SchemaOpKind,
+    SchemaOperation,
+};
+use mago_syntax::cst::{Argument, Block, Call, Expression, MethodBody, Program};
 use mago_syntax::walker::MutWalker;
 
 use crate::ast::{
-    expr_to_class_name, expr_to_literal_display, expr_to_string_literal, find_db_raw_lines,
-    member_selector_name, parse_php_file, variable_name,
+    bytes_to_string, expr_to_class_name, expr_to_literal_display, expr_to_string_literal,
+    expr_to_u32, extract_string_array, find_db_raw_lines, member_selector_name, parse_php_file,
+    variable_name,
 };
 use crate::{AnalyzerError, collect_php_files, relative_path};
 
@@ -47,12 +51,19 @@ pub fn scan_migrations(
             });
         }
 
-        let extracted = extract_migration_from_program(program);
+        let operations = extract_migration_operations(program);
+        let table_name = operations.first().map(|op| op.table_name.clone());
+        let columns = operations
+            .first()
+            .map(|op| op.columns.clone())
+            .unwrap_or_default();
+
         migrations.push(MigrationFile {
             file_path: rel,
-            table_name: extracted.table_name,
-            columns: extracted.columns,
+            table_name,
+            columns,
             has_raw_sql,
+            operations,
         });
     }
 
@@ -60,15 +71,33 @@ pub fn scan_migrations(
     Ok(migrations)
 }
 
-struct ExtractedMigration {
-    table_name: Option<String>,
-    columns: Vec<ColumnDef>,
-}
+fn extract_migration_operations(program: &Program<'_>) -> Vec<SchemaOperation> {
+    // Prefer scanning only `up()` so `down()`'s `dropIfExists` / `dropColumn` don't pollute IR.
+    struct UpFinder<'ast, 'arena> {
+        up_blocks: Vec<&'ast Block<'arena>>,
+    }
 
-fn extract_migration_from_program(program: &Program<'_>) -> ExtractedMigration {
+    impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for UpFinder<'ast, 'arena> {
+        fn walk_in_method(
+            &mut self,
+            method: &'ast mago_syntax::cst::Method<'arena>,
+            _context: &mut (),
+        ) {
+            if bytes_to_string(method.name.value) == "up"
+                && let MethodBody::Concrete(block) = &method.body
+            {
+                self.up_blocks.push(block);
+            }
+        }
+    }
+
+    let mut up_finder = UpFinder {
+        up_blocks: Vec::new(),
+    };
+    up_finder.walk_program(program, &mut ());
+
     struct SchemaVisitor {
-        table_name: Option<String>,
-        columns: Vec<ColumnDef>,
+        operations: Vec<SchemaOperation>,
     }
 
     impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for SchemaVisitor {
@@ -82,36 +111,51 @@ fn extract_migration_from_program(program: &Program<'_>) -> ExtractedMigration {
             let Some(method_name) = member_selector_name(&static_call.method) else {
                 return;
             };
-            if class_name != "Schema" || (method_name != "create" && method_name != "table") {
+            let kind = match method_name.as_str() {
+                "create" => SchemaOpKind::Create,
+                "table" => SchemaOpKind::Alter,
+                _ => return,
+            };
+            if class_name != "Schema" {
                 return;
             }
 
             let args: Vec<_> = static_call.argument_list.arguments.iter().collect();
-            if self.table_name.is_none()
-                && let Some(Argument::Positional(pos)) = args.first()
-            {
-                self.table_name = expr_to_string_literal(pos.value);
-            }
+            let Some(table_name) = args.first().and_then(|a| match a {
+                Argument::Positional(p) => expr_to_string_literal(p.value),
+                Argument::Named(n) => expr_to_string_literal(n.value),
+            }) else {
+                return;
+            };
 
+            let mut columns = Vec::new();
             if let Some(Argument::Positional(pos)) = args.get(1)
                 && let Expression::Closure(closure) = pos.value
             {
                 let mut col_visitor = BlueprintVisitor::default();
                 col_visitor.walk_block(&closure.body, &mut ());
-                self.columns.extend(col_visitor.columns);
+                columns.extend(col_visitor.columns);
             }
+
+            self.operations.push(SchemaOperation {
+                kind,
+                table_name,
+                columns,
+            });
         }
     }
 
     let mut visitor = SchemaVisitor {
-        table_name: None,
-        columns: Vec::new(),
+        operations: Vec::new(),
     };
-    visitor.walk_program(program, &mut ());
-    ExtractedMigration {
-        table_name: visitor.table_name,
-        columns: visitor.columns,
+    if up_finder.up_blocks.is_empty() {
+        visitor.walk_program(program, &mut ());
+    } else {
+        for block in up_finder.up_blocks {
+            visitor.walk_block(block, &mut ());
+        }
     }
+    visitor.operations
 }
 
 #[derive(Default)]
@@ -131,34 +175,49 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for BlueprintVisitor {
     }
 }
 
+fn is_non_column_blueprint_method(name: &str) -> bool {
+    matches!(
+        name,
+        "index"
+            | "unique"
+            | "primary"
+            | "fullText"
+            | "spatialIndex"
+            | "foreign"
+            | "dropColumn"
+            | "dropForeign"
+            | "dropConstrainedForeignId"
+            | "dropIndex"
+            | "dropUnique"
+            | "dropPrimary"
+            | "dropFullText"
+            | "dropSpatialIndex"
+            | "renameColumn"
+            | "renameIndex"
+            | "dropTimestamps"
+            | "dropSoftDeletes"
+            | "dropRememberToken"
+            | "dropMorphs"
+            | "engine"
+            | "charset"
+            | "collation"
+            | "comment"
+            | "after"
+    )
+}
+
 fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
+    struct ChainItem<'a> {
+        method: String,
+        args: Vec<&'a Argument<'a>>,
+    }
+
     let mut chain = Vec::new();
     let mut current = expr;
     while let Expression::Call(Call::Method(mc)) = current {
-        let method_name = member_selector_name(&mc.method)?;
-        let first_arg = mc
-            .argument_list
-            .arguments
-            .iter()
-            .next()
-            .and_then(|arg| match arg {
-                Argument::Positional(p) => {
-                    expr_to_string_literal(p.value).or_else(|| expr_to_literal_display(p.value))
-                }
-                Argument::Named(n) => {
-                    expr_to_string_literal(n.value).or_else(|| expr_to_literal_display(n.value))
-                }
-            });
-        let first_lit = mc
-            .argument_list
-            .arguments
-            .iter()
-            .next()
-            .and_then(|arg| match arg {
-                Argument::Positional(p) => expr_to_literal_display(p.value),
-                Argument::Named(n) => expr_to_literal_display(n.value),
-            });
-        chain.push((method_name, first_arg, first_lit));
+        let method = member_selector_name(&mc.method)?;
+        let args: Vec<_> = mc.argument_list.arguments.iter().collect();
+        chain.push(ChainItem { method, args });
         current = mc.object;
     }
 
@@ -169,11 +228,21 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
         return None;
     }
 
-    // `chain` was collected outer-to-inner; reverse so index 0 is the base column call.
     chain.reverse();
-    let (base_method, base_arg, _) = chain.first()?;
+    let base = chain.first()?;
+    let base_method = base.method.as_str();
 
-    if base_method == "timestamps" {
+    if is_non_column_blueprint_method(base_method) {
+        return None;
+    }
+
+    let first_arg_expr = base.args.first().map(|arg| match arg {
+        Argument::Positional(p) => p.value,
+        Argument::Named(n) => n.value,
+    });
+    let first_arg_str = first_arg_expr.and_then(expr_to_string_literal);
+
+    if base_method == "timestamps" || base_method == "nullableTimestamps" {
         return Some(vec![
             ColumnDef {
                 name: "created_at".to_string(),
@@ -182,6 +251,10 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
                 unique: false,
                 constrained: false,
                 default_value: None,
+                unsigned: false,
+                precision: None,
+                scale: None,
+                enum_values: vec![],
             },
             ColumnDef {
                 name: "updated_at".to_string(),
@@ -190,12 +263,47 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
                 unique: false,
                 constrained: false,
                 default_value: None,
+                unsigned: false,
+                precision: None,
+                scale: None,
+                enum_values: vec![],
             },
         ]);
     }
 
+    if base_method == "rememberToken" {
+        return Some(vec![ColumnDef {
+            name: "remember_token".to_string(),
+            column_type: "rememberToken".to_string(),
+            nullable: true,
+            unique: false,
+            constrained: false,
+            default_value: None,
+            unsigned: false,
+            precision: None,
+            scale: None,
+            enum_values: vec![],
+        }]);
+    }
+
+    if base_method == "softDeletes" || base_method == "softDeletesTz" {
+        let name = first_arg_str.unwrap_or_else(|| "deleted_at".to_string());
+        return Some(vec![ColumnDef {
+            name,
+            column_type: "softDeletes".to_string(),
+            nullable: true,
+            unique: false,
+            constrained: false,
+            default_value: None,
+            unsigned: false,
+            precision: None,
+            scale: None,
+            enum_values: vec![],
+        }]);
+    }
+
     if base_method == "id" {
-        let name = base_arg.clone().unwrap_or_else(|| "id".to_string());
+        let name = first_arg_str.unwrap_or_else(|| "id".to_string());
         return Some(vec![ColumnDef {
             name,
             column_type: "bigIncrements".to_string(),
@@ -203,22 +311,84 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
             unique: true,
             constrained: false,
             default_value: None,
+            unsigned: false,
+            precision: None,
+            scale: None,
+            enum_values: vec![],
         }]);
     }
 
-    let col_name = base_arg.clone()?;
+    let col_name = first_arg_str?;
+
+    let (normalized_type, mut unsigned) = match base_method {
+        "unsignedBigInteger" => ("bigInteger".to_string(), true),
+        "unsignedInteger" => ("integer".to_string(), true),
+        "unsignedSmallInteger" => ("smallInteger".to_string(), true),
+        "unsignedTinyInteger" => ("tinyInteger".to_string(), true),
+        other => (other.to_string(), false),
+    };
+
+    let precision = base
+        .args
+        .get(1)
+        .map(|arg| match arg {
+            Argument::Positional(p) => p.value,
+            Argument::Named(n) => n.value,
+        })
+        .and_then(expr_to_u32);
+    let scale = base
+        .args
+        .get(2)
+        .map(|arg| match arg {
+            Argument::Positional(p) => p.value,
+            Argument::Named(n) => n.value,
+        })
+        .and_then(expr_to_u32);
+
+    let enum_values = if base_method == "enum" || base_method == "set" {
+        base.args
+            .get(1)
+            .map(|arg| match arg {
+                Argument::Positional(p) => p.value,
+                Argument::Named(n) => n.value,
+            })
+            .and_then(extract_string_array)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let mut nullable = false;
     let mut unique = false;
     let mut constrained = false;
     let mut default_value = None;
-    for (modifier, _, arg_lit) in chain.iter().skip(1) {
-        match modifier.as_str() {
-            "nullable" => nullable = true,
+    for item in chain.iter().skip(1) {
+        match item.method.as_str() {
+            "nullable" => {
+                // `->nullable(false)` makes it non-null; `->nullable()` / `->nullable(true)` makes it nullable.
+                let arg_bool = item.args.first().and_then(|arg| {
+                    let expr = match arg {
+                        Argument::Positional(p) => p.value,
+                        Argument::Named(n) => n.value,
+                    };
+                    expr_to_literal_display(expr)
+                });
+                if arg_bool.as_deref() != Some("false") {
+                    nullable = true;
+                }
+            }
             "unique" => unique = true,
             "constrained" => constrained = true,
+            "unsigned" => unsigned = true,
             "default" => {
-                if let Some(lit) = arg_lit {
-                    default_value = Some(lit.clone());
+                if let Some(arg) = item.args.first() {
+                    let expr = match arg {
+                        Argument::Positional(p) => p.value,
+                        Argument::Named(n) => n.value,
+                    };
+                    if let Some(lit) = expr_to_literal_display(expr) {
+                        default_value = Some(lit);
+                    }
                 }
             }
             _ => {}
@@ -227,10 +397,14 @@ fn parse_blueprint_chain(expr: &Expression<'_>) -> Option<Vec<ColumnDef>> {
 
     Some(vec![ColumnDef {
         name: col_name,
-        column_type: base_method.clone(),
+        column_type: normalized_type,
         nullable,
         unique,
         constrained,
         default_value,
+        unsigned,
+        precision,
+        scale,
+        enum_values,
     }])
 }

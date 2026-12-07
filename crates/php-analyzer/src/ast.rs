@@ -93,6 +93,14 @@ pub fn expr_to_literal_display(expr: &Expression<'_>) -> Option<String> {
     }
 }
 
+pub fn expr_to_u32(expr: &Expression<'_>) -> Option<u32> {
+    match expr {
+        Expression::Parenthesized(p) => expr_to_u32(p.expression),
+        Expression::Literal(Literal::Integer(i)) => i.value.and_then(|v| u32::try_from(v).ok()),
+        _ => None,
+    }
+}
+
 /// Extracts a short class name from `Post::class`, `App\Models\Post`, or `'Post'`.
 pub fn expr_to_class_name(expr: &Expression<'_>) -> Option<String> {
     match expr {

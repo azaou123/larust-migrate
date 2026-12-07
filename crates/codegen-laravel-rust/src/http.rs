@@ -32,13 +32,22 @@ pub fn generate_http(project: &LaravelProject) -> HttpOutput {
     files.push((PathBuf::from("src/http/requests/mod.rs"), requests_mod));
 
     // 2. Controllers -> src/http/handlers/
+    let controller_mods = assign_controller_modules(&project.controllers);
     let mut handlers_mod = String::new();
+    let mut handler_param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+
     for ctrl in &project.controllers {
-        let mod_name = controller_module_name(&ctrl.name);
+        let mod_name = controller_mods
+            .get(&ctrl.file_path)
+            .expect("assigned controller module");
         let _ = writeln!(handlers_mod, "pub mod {mod_name};");
+        let (code, param_counts) = render_controller(ctrl, project);
+        for (action, count) in param_counts {
+            handler_param_counts.insert((ctrl.name.clone(), action), count);
+        }
         files.push((
             PathBuf::from(format!("src/http/handlers/{mod_name}.rs")),
-            render_controller(ctrl, project),
+            code,
         ));
     }
     if project.controllers.is_empty() {
@@ -71,14 +80,24 @@ pub fn generate_http(project: &LaravelProject) -> HttpOutput {
         let _ = writeln!(routes_mod, "pub mod web;");
         files.push((
             PathBuf::from("src/routes/web.rs"),
-            render_routes_file(&web_routes, project),
+            render_routes_file(
+                &web_routes,
+                project,
+                &controller_mods,
+                &handler_param_counts,
+            ),
         ));
     }
     if has_api_routes {
         let _ = writeln!(routes_mod, "pub mod api;");
         files.push((
             PathBuf::from("src/routes/api.rs"),
-            render_routes_file(&api_routes, project),
+            render_routes_file(
+                &api_routes,
+                project,
+                &controller_mods,
+                &handler_param_counts,
+            ),
         ));
     }
     if !has_web_routes && !has_api_routes {
@@ -91,6 +110,40 @@ pub fn generate_http(project: &LaravelProject) -> HttpOutput {
         has_web_routes,
         has_api_routes,
     }
+}
+
+fn assign_controller_modules(controllers: &[ControllerDef]) -> BTreeMap<String, String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for ctrl in controllers {
+        let base = controller_module_name(&ctrl.name);
+        *counts.entry(base).or_default() += 1;
+    }
+
+    let mut assigned = BTreeMap::new();
+    let mut seen_mods = BTreeSet::new();
+    for ctrl in controllers {
+        let base = controller_module_name(&ctrl.name);
+        let candidate =
+            if counts.get(&base).copied().unwrap_or(0) <= 1 && !seen_mods.contains(&base) {
+                base
+            } else {
+                let trimmed_path = ctrl
+                    .file_path
+                    .strip_prefix("app/Http/Controllers/")
+                    .unwrap_or(&ctrl.file_path)
+                    .trim_end_matches(".php")
+                    .trim_end_matches("Controller");
+                to_snake_case(trimmed_path)
+            };
+        let mut unique = candidate.clone();
+        let mut suffix = 2;
+        while !seen_mods.insert(unique.clone()) {
+            unique = format!("{candidate}_{suffix}");
+            suffix += 1;
+        }
+        assigned.insert(ctrl.file_path.clone(), unique);
+    }
+    assigned
 }
 
 pub fn controller_module_name(controller_name: &str) -> String {
@@ -192,27 +245,40 @@ fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) 
     (rust_type, attrs, todos)
 }
 
-fn render_controller(ctrl: &ControllerDef, project: &LaravelProject) -> String {
+fn render_controller(
+    ctrl: &ControllerDef,
+    project: &LaravelProject,
+) -> (String, BTreeMap<String, usize>) {
     let mut out = String::new();
     let _ = writeln!(out, "// Migrated from: {}", ctrl.file_path);
 
     let route_params_by_action = collect_route_params_for_controller(&ctrl.name, project);
-    let uses_params = route_params_by_action.values().any(|p| !p.is_empty());
+    let uses_params = ctrl
+        .actions
+        .iter()
+        .any(|a| route_params_by_action.get(a).is_some_and(|p| !p.is_empty()));
 
     if uses_params {
         let _ = writeln!(out, "use laravel::prelude::*;");
         let _ = writeln!(out);
     }
 
+    let mut emitted_counts = BTreeMap::new();
+    let mut seen_fn_names = BTreeSet::new();
+
     for (idx, action) in ctrl.actions.iter().enumerate() {
+        let fn_name = sanitize_ident(action);
+        if !seen_fn_names.insert(fn_name.clone()) {
+            continue;
+        }
         if idx > 0 {
             let _ = writeln!(out);
         }
-        let fn_name = sanitize_ident(action);
         let params = route_params_by_action
             .get(action)
             .cloned()
             .unwrap_or_default();
+        emitted_counts.insert(action.clone(), params.len());
 
         let _ = writeln!(
             out,
@@ -237,7 +303,16 @@ fn render_controller(ctrl: &ControllerDef, project: &LaravelProject) -> String {
                 ctrl.name, action
             );
         } else {
-            let idents: Vec<_> = params.iter().map(|p| sanitize_ident(p)).collect();
+            let mut idents = Vec::new();
+            let mut seen_idents = BTreeSet::new();
+            for (i, p) in params.iter().enumerate() {
+                let mut ident = sanitize_ident(p);
+                if !seen_idents.insert(ident.clone()) {
+                    ident = format!("{ident}_{i}");
+                    seen_idents.insert(ident.clone());
+                }
+                idents.push(ident);
+            }
             let types = vec!["String"; idents.len()].join(", ");
             let _ = writeln!(
                 out,
@@ -250,7 +325,7 @@ fn render_controller(ctrl: &ControllerDef, project: &LaravelProject) -> String {
         let _ = writeln!(out, "}}");
     }
 
-    out
+    (out, emitted_counts)
 }
 
 fn collect_route_params_for_controller(
@@ -282,42 +357,21 @@ fn extract_uri_params(uri: &str) -> Vec<String> {
     params
 }
 
-fn render_routes_file(routes: &[&RouteDef], project: &LaravelProject) -> String {
-    let mut out = String::new();
-    if let Some(first) = routes.first() {
-        let _ = writeln!(out, "// Migrated from: {}", first.file_path);
-    }
-    let _ = writeln!(out, "use laravel::prelude::*;");
-
-    let mut handler_mods = BTreeSet::new();
-    for route in routes {
-        if let Some((ctrl, _)) = route.handler.split_once('@')
-            && project.controllers.iter().any(|c| c.name == ctrl)
-        {
-            handler_mods.insert(controller_module_name(ctrl));
-        }
-    }
-
-    if !handler_mods.is_empty() {
-        let _ = writeln!(out);
-        let mods: Vec<_> = handler_mods.into_iter().collect();
-        if mods.len() == 1 {
-            let _ = writeln!(out, "use crate::http::handlers::{};", mods[0]);
-        } else {
-            let _ = writeln!(out, "use crate::http::handlers::{{{}}};", mods.join(", "));
-        }
-    }
-
-    let _ = writeln!(out);
-    let _ = writeln!(out, "pub fn routes(route: &mut Router) {{");
+fn render_routes_file(
+    routes: &[&RouteDef],
+    project: &LaravelProject,
+    controller_mods: &BTreeMap<String, String>,
+    handler_param_counts: &BTreeMap<(String, String), usize>,
+) -> String {
+    let mut used_mods = BTreeSet::new();
+    let mut body_lines = Vec::new();
 
     for route in routes {
         if !route.middleware.is_empty() {
-            let _ = writeln!(
-                out,
+            body_lines.push(format!(
                 "    // TODO(migrate): attach middleware {:?}",
                 route.middleware
-            );
+            ));
         }
 
         let verb = match route.method.as_str() {
@@ -328,34 +382,78 @@ fn render_routes_file(routes: &[&RouteDef], project: &LaravelProject) -> String 
             "DELETE" => "delete",
             "OPTIONS" => "options",
             other => {
-                let _ = writeln!(
-                    out,
+                body_lines.push(format!(
                     "    // TODO(migrate): unsupported HTTP method `{other}` for {} -> {}",
                     route.uri, route.handler
-                );
+                ));
                 continue;
             }
         };
 
-        if let Some((ctrl, action)) = route.handler.split_once('@')
-            && project.controllers.iter().any(|c| c.name == ctrl)
+        if let Some((ctrl_name, action)) = route.handler.split_once('@')
+            && let Some(ctrl) = project.controllers.iter().find(|c| c.name == ctrl_name)
+            && ctrl.actions.iter().any(|a| a == action)
         {
-            let mod_name = controller_module_name(ctrl);
+            let route_param_count = extract_uri_params(&route.uri).len();
+            let handler_params = handler_param_counts
+                .get(&(ctrl.name.clone(), action.to_string()))
+                .copied()
+                .unwrap_or(0);
+
+            if route_param_count != handler_params {
+                body_lines.push(format!(
+                    "    // TODO(migrate): parameter count mismatch ({route_param_count} vs {handler_params}) for {} {} -> {}",
+                    route.method, route.uri, route.handler
+                ));
+                continue;
+            }
+
+            let mod_name = controller_mods
+                .get(&ctrl.file_path)
+                .expect("assigned controller module");
             let fn_name = sanitize_ident(action);
-            let _ = writeln!(
-                out,
+            used_mods.insert(mod_name.clone());
+            body_lines.push(format!(
                 "    route.{verb}({:?}, {mod_name}::{fn_name});",
                 route.uri
-            );
+            ));
         } else {
-            let _ = writeln!(
-                out,
+            body_lines.push(format!(
                 "    // TODO(migrate): wire handler `{}` for {} {}",
                 route.handler, route.method, route.uri
-            );
+            ));
         }
     }
 
+    let mut out = String::new();
+    if let Some(first) = routes.first() {
+        let _ = writeln!(out, "// Migrated from: {}", first.file_path);
+    }
+    let _ = writeln!(out, "use laravel::prelude::*;");
+
+    if !used_mods.is_empty() {
+        let _ = writeln!(out);
+        let mods: Vec<_> = used_mods.into_iter().collect();
+        if mods.len() == 1 {
+            let _ = writeln!(out, "use crate::http::handlers::{};", mods[0]);
+        } else {
+            let _ = writeln!(out, "use crate::http::handlers::{{{}}};", mods.join(", "));
+        }
+    }
+
+    let _ = writeln!(out);
+    let route_param = if body_lines
+        .iter()
+        .any(|l| l.trim_start().starts_with("route."))
+    {
+        "route"
+    } else {
+        "_route"
+    };
+    let _ = writeln!(out, "pub fn routes({route_param}: &mut Router) {{");
+    for line in body_lines {
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(out, "}}");
     out
 }

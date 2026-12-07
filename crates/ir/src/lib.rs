@@ -85,6 +85,22 @@ pub struct MigrationFile {
     pub table_name: Option<String>,
     pub columns: Vec<ColumnDef>,
     pub has_raw_sql: bool,
+    #[serde(default)]
+    pub operations: Vec<SchemaOperation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaOpKind {
+    Create,
+    Alter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SchemaOperation {
+    pub kind: SchemaOpKind,
+    pub table_name: String,
+    pub columns: Vec<ColumnDef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -95,6 +111,14 @@ pub struct ColumnDef {
     pub unique: bool,
     pub constrained: bool,
     pub default_value: Option<String>,
+    #[serde(default)]
+    pub unsigned: bool,
+    #[serde(default)]
+    pub precision: Option<u32>,
+    #[serde(default)]
+    pub scale: Option<u32>,
+    #[serde(default)]
+    pub enum_values: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -206,8 +230,13 @@ mod tests {
                     unique: false,
                     constrained: false,
                     default_value: None,
+                    unsigned: false,
+                    precision: None,
+                    scale: None,
+                    enum_values: vec![],
                 }],
                 has_raw_sql: false,
+                operations: vec![],
             }],
             models: vec![EloquentModel {
                 name: "Post".to_string(),
