@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,6 +12,10 @@ use larust_migrate_codegen_laravel_rust::{
 };
 use larust_migrate_ir::{DiagnosticSeverity, LaravelProject, PackageMappingStatus};
 use larust_migrate_php_analyzer::analyze_project;
+use larust_migrate_verifier::{
+    ParityOptions, ParityStatus, ProxyFormat, ProxyOptions, generate_strangler_proxy,
+    verify_http_parity,
+};
 
 #[derive(Parser)]
 #[command(
@@ -83,6 +88,75 @@ enum Commands {
         #[arg(long, default_value_t = 3)]
         max_fix_attempts: usize,
     },
+
+    /// Verify HTTP status and JSON contract parity between running PHP and Rust servers
+    Verify {
+        /// Path to a Laravel PHP project root or a pre-generated ir.json file
+        path_or_ir: PathBuf,
+
+        /// Base URL of the running Laravel PHP server
+        #[arg(long, value_name = "URL")]
+        php_url: String,
+
+        /// Base URL of the running Laravel Rust server
+        #[arg(long, value_name = "URL")]
+        rust_url: String,
+
+        /// Sample route parameter substitution in key=value form (repeatable)
+        #[arg(long = "param", value_name = "KEY=VAL")]
+        params: Vec<String>,
+
+        /// Output the parity report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Generate a Strangler Fig reverse-proxy manifest (Caddyfile or nginx.conf)
+    Proxy {
+        /// Path to a Laravel PHP project root or a pre-generated ir.json file
+        path_or_ir: PathBuf,
+
+        /// Reverse proxy configuration format
+        #[arg(long, default_value_t = ProxyFormatArg::Caddy)]
+        format: ProxyFormatArg,
+
+        /// Legacy Laravel PHP upstream host:port
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        php_upstream: String,
+
+        /// Migrated Laravel Rust upstream host:port
+        #[arg(long, default_value = "127.0.0.1:8000")]
+        rust_upstream: String,
+
+        /// Write the generated proxy manifest to a file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum ProxyFormatArg {
+    Caddy,
+    Nginx,
+}
+
+impl std::fmt::Display for ProxyFormatArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            ProxyFormatArg::Caddy => "caddy",
+            ProxyFormatArg::Nginx => "nginx",
+        };
+        f.write_str(s)
+    }
+}
+
+impl From<ProxyFormatArg> for ProxyFormat {
+    fn from(value: ProxyFormatArg) -> Self {
+        match value {
+            ProxyFormatArg::Caddy => ProxyFormat::Caddy,
+            ProxyFormatArg::Nginx => ProxyFormat::Nginx,
+        }
+    }
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -189,6 +263,20 @@ fn main() -> ExitCode {
             ai_base_url,
             max_fix_attempts,
         ),
+        Commands::Verify {
+            path_or_ir,
+            php_url,
+            rust_url,
+            params,
+            json,
+        } => run_verify(path_or_ir, php_url, rust_url, params, json),
+        Commands::Proxy {
+            path_or_ir,
+            format,
+            php_upstream,
+            rust_upstream,
+            out,
+        } => run_proxy(path_or_ir, format, php_upstream, rust_upstream, out),
     }
 }
 
@@ -360,6 +448,129 @@ fn run_analyze(path: PathBuf, emit_ir: Option<PathBuf>, json: bool) -> ExitCode 
     }
 
     print_report(&project, emit_ir.as_deref());
+    ExitCode::SUCCESS
+}
+
+fn load_project_or_ir(path_or_ir: &std::path::Path) -> Result<LaravelProject, String> {
+    if path_or_ir.is_file() {
+        let content = std::fs::read_to_string(path_or_ir)
+            .map_err(|e| format!("failed to read {}: {e}", path_or_ir.display()))?;
+        serde_json::from_str(&content)
+            .map_err(|e| format!("failed to parse IR JSON {}: {e}", path_or_ir.display()))
+    } else {
+        analyze_project(path_or_ir).map_err(|e| e.to_string())
+    }
+}
+
+fn run_verify(
+    path_or_ir: PathBuf,
+    php_url: String,
+    rust_url: String,
+    params: Vec<String>,
+    json: bool,
+) -> ExitCode {
+    let project = match load_project_or_ir(&path_or_ir) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut sample_params = BTreeMap::new();
+    for pair in params {
+        if let Some((k, v)) = pair.split_once('=') {
+            sample_params.insert(k.trim().to_string(), v.trim().to_string());
+        } else {
+            eprintln!("error: invalid --param `{pair}` (expected KEY=VAL)");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let report = match verify_http_parity(
+        &project,
+        &ParityOptions {
+            php_base_url: php_url,
+            rust_base_url: rust_url,
+            sample_params,
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error verifying HTTP parity: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("error serializing parity report: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!(
+            "HTTP Parity Summary: {} passed, {} failed, {} skipped",
+            report.passed, report.failed, report.skipped
+        );
+        for res in &report.results {
+            let tag = match res.status {
+                ParityStatus::Passed => "PASS",
+                ParityStatus::Failed => "FAIL",
+                ParityStatus::Skipped => "SKIP",
+            };
+            let target = res.resolved_path.as_deref().unwrap_or(&res.uri);
+            println!("  [{tag}] {} {target} - {}", res.method, res.details);
+        }
+    }
+
+    if report.failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_proxy(
+    path_or_ir: PathBuf,
+    format: ProxyFormatArg,
+    php_upstream: String,
+    rust_upstream: String,
+    out: Option<PathBuf>,
+) -> ExitCode {
+    let project = match load_project_or_ir(&path_or_ir) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let manifest = generate_strangler_proxy(
+        &project,
+        &ProxyOptions {
+            format: format.into(),
+            php_upstream,
+            rust_upstream,
+            ..Default::default()
+        },
+    );
+
+    if let Some(out_path) = out {
+        if let Err(err) = std::fs::write(&out_path, manifest) {
+            eprintln!("error writing {}: {err}", out_path.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "Wrote Strangler Fig proxy manifest -> {}",
+            out_path.display()
+        );
+    } else {
+        print!("{manifest}");
+    }
+
     ExitCode::SUCCESS
 }
 

@@ -743,6 +743,7 @@ dependencies = [
  "larust-migrate-codegen-laravel-rust",
  "larust-migrate-ir",
  "larust-migrate-php-analyzer",
+ "larust-migrate-verifier",
  "schemars",
  "serde_json",
 ]
@@ -802,6 +803,17 @@ dependencies = [
  "serde_json",
  "thiserror",
  "walkdir",
+]
+
+[[package]]
+name = "larust-migrate-verifier"
+version = "0.1.0"
+dependencies = [
+ "larust-migrate-ir",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ureq",
 ]
 
 [[package]]

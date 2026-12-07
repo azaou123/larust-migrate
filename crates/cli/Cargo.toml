@@ -14,6 +14,7 @@ larust-migrate-ir.workspace = true
 larust-migrate-php-analyzer.workspace = true
 larust-migrate-codegen-laravel-rust.workspace = true
 larust-migrate-ai-bridge.workspace = true
+larust-migrate-verifier.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
