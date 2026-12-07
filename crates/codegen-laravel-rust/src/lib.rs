@@ -132,7 +132,7 @@ impl CodegenTarget for LaravelRustTarget {
         }
 
         let (has_web_routes, has_api_routes) = if include_http {
-            let http_out = http::generate_http(project);
+            let http_out = http::generate_http(project, include_data);
             for (path, content) in http_out.files {
                 files.insert(path, content);
             }

@@ -2,17 +2,21 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use larust_migrate_ir::{
-    ControllerDef, DiagnosticSeverity, EloquentModel, FormRequestDef, MigrationDiagnostic,
+    ActionDef, ActionPattern, ControllerDef, DiagnosticSeverity, EloquentModel, FormRequestDef,
+    MigrationDiagnostic,
 };
 use mago_database::file::File;
 use mago_span::HasSpan;
 use mago_syntax::cst::{
-    Argument, Block, Call, Class, ClassLikeMember, Expression, Foreach, MethodBody, Modifier,
-    NullSafePropertyAccess, Program, PropertyAccess,
+    Argument, Block, Call, Class, ClassLikeMember, Expression, Foreach, Hint, Method, MethodBody,
+    Modifier, NullSafePropertyAccess, Program, PropertyAccess,
 };
 use mago_syntax::walker::MutWalker;
 
-use crate::ast::{bytes_to_string, find_db_raw_lines, member_selector_name, parse_php_file};
+use crate::ast::{
+    bytes_to_string, expr_to_class_name, find_db_raw_lines, is_db_raw_call, member_selector_name,
+    parse_php_file,
+};
 use crate::requests::extract_rules_map;
 use crate::{AnalyzerError, collect_php_files, relative_path};
 
@@ -26,6 +30,7 @@ pub fn scan_controllers(
         return Ok((Vec::new(), Vec::new()));
     }
 
+    let model_names: BTreeSet<String> = models.iter().map(|m| m.name.clone()).collect();
     let relation_names: BTreeSet<String> = models
         .iter()
         .flat_map(|m| m.relations.iter().map(|r| r.name.clone()))
@@ -60,7 +65,7 @@ pub fn scan_controllers(
         }
 
         detect_n_plus_one(&rel, &file, program, &relation_names, diagnostics);
-        let (ctrls, reqs) = extract_controllers_from_program(&rel, program);
+        let (ctrls, reqs) = extract_controllers_from_program(&rel, &file, program, &model_names);
         controllers.extend(ctrls);
         inline_requests.extend(reqs);
     }
@@ -163,10 +168,14 @@ fn detect_n_plus_one(
 
 fn extract_controllers_from_program(
     rel_path: &str,
+    file: &File,
     program: &Program<'_>,
+    model_names: &BTreeSet<String>,
 ) -> (Vec<ControllerDef>, Vec<FormRequestDef>) {
     struct ControllerVisitor<'a> {
         rel_path: &'a str,
+        file: &'a File,
+        model_names: &'a BTreeSet<String>,
         controllers: Vec<ControllerDef>,
         inline_requests: Vec<FormRequestDef>,
     }
@@ -175,6 +184,7 @@ fn extract_controllers_from_program(
         fn walk_in_class(&mut self, class: &'ast Class<'arena>, _context: &mut ()) {
             let name = bytes_to_string(class.name.value);
             let mut actions = Vec::new();
+            let mut action_defs = Vec::new();
             let ctrl_stem = name
                 .strip_suffix("Controller")
                 .filter(|s| !s.is_empty())
@@ -192,21 +202,42 @@ fn extract_controllers_from_program(
                             .any(|m| matches!(m, Modifier::Protected(_) | Modifier::Private(_)));
                     let method_name = bytes_to_string(method.name.value);
                     if is_public && !method.is_static() && !method_name.starts_with("__") {
-                        if let MethodBody::Concrete(block) = &method.body
-                            && let Some(rules) = extract_inline_validate(block)
-                            && !rules.is_empty()
-                        {
-                            let req_name =
-                                format!("{}{}Request", to_pascal_ident(&method_name), ctrl_stem);
-                            self.inline_requests.push(FormRequestDef {
-                                name: req_name,
-                                file_path: self.rel_path.to_string(),
-                                rules,
-                                controller: Some(name.clone()),
-                                action: Some(method_name.clone()),
-                            });
-                        }
-                        actions.push(method_name);
+                        let span = method.span();
+                        let start = (span.start.offset as usize).min(self.file.contents.len());
+                        let end = (span.end.offset as usize).min(self.file.contents.len());
+                        let source_snippet = (start < end).then(|| {
+                            String::from_utf8_lossy(&self.file.contents[start..end]).into_owned()
+                        });
+
+                        let pattern = match &method.body {
+                            MethodBody::Concrete(block) => {
+                                if let Some(rules) = extract_inline_validate(block)
+                                    && !rules.is_empty()
+                                {
+                                    let req_name = format!(
+                                        "{}{}Request",
+                                        to_pascal_ident(&method_name),
+                                        ctrl_stem
+                                    );
+                                    self.inline_requests.push(FormRequestDef {
+                                        name: req_name,
+                                        file_path: self.rel_path.to_string(),
+                                        rules,
+                                        controller: Some(name.clone()),
+                                        action: Some(method_name.clone()),
+                                    });
+                                }
+                                detect_action_pattern(method, block, self.model_names)
+                            }
+                            MethodBody::Abstract(_) => ActionPattern::Custom,
+                        };
+
+                        actions.push(method_name.clone());
+                        action_defs.push(ActionDef {
+                            name: method_name,
+                            pattern,
+                            source_snippet,
+                        });
                     }
                 }
             }
@@ -215,17 +246,143 @@ fn extract_controllers_from_program(
                 name,
                 file_path: self.rel_path.to_string(),
                 actions,
+                action_defs,
             });
         }
     }
 
     let mut visitor = ControllerVisitor {
         rel_path,
+        file,
+        model_names,
         controllers: Vec::new(),
         inline_requests: Vec::new(),
     };
     visitor.walk_program(program, &mut ());
     (visitor.controllers, visitor.inline_requests)
+}
+
+fn detect_action_pattern(
+    method: &Method<'_>,
+    block: &Block<'_>,
+    model_names: &BTreeSet<String>,
+) -> ActionPattern {
+    let mut bound_model: Option<String> = None;
+    for param in method.parameter_list.parameters.iter() {
+        if let Some(Hint::Identifier(ident)) = &param.hint {
+            let candidate = bytes_to_string(ident.last_segment());
+            if model_names.contains(&candidate) {
+                bound_model = Some(candidate);
+                break;
+            }
+        }
+    }
+
+    struct BodyInspector<'a> {
+        model_names: &'a BTreeSet<String>,
+        has_raw_sql: bool,
+        returns_json: bool,
+        calls_delete: bool,
+        list_model: Option<String>,
+        find_model: Option<String>,
+    }
+
+    impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for BodyInspector<'_> {
+        fn walk_in_call(&mut self, call: &'ast Call<'arena>, _context: &mut ()) {
+            match call {
+                Call::StaticMethod(sc) => {
+                    if is_db_raw_call(sc) {
+                        self.has_raw_sql = true;
+                        return;
+                    }
+                    let Some(cls) = expr_to_class_name(sc.class) else {
+                        return;
+                    };
+                    if !self.model_names.contains(&cls) {
+                        return;
+                    }
+                    let Some(m) = member_selector_name(&sc.method) else {
+                        return;
+                    };
+                    match m.as_str() {
+                        "all" | "get" if self.list_model.is_none() => {
+                            self.list_model = Some(cls);
+                        }
+                        "findOrFail" | "find" if self.find_model.is_none() => {
+                            self.find_model = Some(cls);
+                        }
+                        _ => {}
+                    }
+                }
+                Call::Method(mc) => {
+                    let Some(m) = member_selector_name(&mc.method) else {
+                        return;
+                    };
+                    match m.as_str() {
+                        "json" => self.returns_json = true,
+                        "delete" => self.calls_delete = true,
+                        "get" => {
+                            if let Some(root_model) =
+                                find_static_model_root(mc.object, self.model_names)
+                                && self.list_model.is_none()
+                            {
+                                self.list_model = Some(root_model);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut inspector = BodyInspector {
+        model_names,
+        has_raw_sql: false,
+        returns_json: false,
+        calls_delete: false,
+        list_model: None,
+        find_model: None,
+    };
+    inspector.walk_block(block, &mut ());
+
+    if inspector.has_raw_sql {
+        return ActionPattern::Custom;
+    }
+
+    let target_single = bound_model.or(inspector.find_model);
+    if let Some(model) = target_single {
+        if inspector.calls_delete {
+            return ActionPattern::DeleteModel { model };
+        }
+        if inspector.returns_json {
+            return ActionPattern::ShowModel { model };
+        }
+    }
+
+    if inspector.returns_json
+        && let Some(model) = inspector.list_model
+    {
+        return ActionPattern::ListModel { model };
+    }
+
+    ActionPattern::Custom
+}
+
+fn find_static_model_root(expr: &Expression<'_>, model_names: &BTreeSet<String>) -> Option<String> {
+    let mut current = expr;
+    while let Expression::Call(call) = current {
+        match call {
+            Call::Method(mc) => current = mc.object,
+            Call::StaticMethod(sc) => {
+                let cls = expr_to_class_name(sc.class)?;
+                return model_names.contains(&cls).then_some(cls);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn extract_inline_validate(
@@ -320,8 +477,13 @@ class EventController extends Controller
             Cow::Borrowed(php.as_bytes()),
         );
         let program = parse_file(&arena, &file);
-        let (ctrls, reqs) =
-            extract_controllers_from_program("app/Http/Controllers/EventController.php", program);
+        let models = BTreeSet::new();
+        let (ctrls, reqs) = extract_controllers_from_program(
+            "app/Http/Controllers/EventController.php",
+            &file,
+            program,
+            &models,
+        );
 
         assert_eq!(ctrls.len(), 1);
         assert_eq!(reqs.len(), 1);
@@ -333,5 +495,76 @@ class EventController extends Controller
             &vec!["required", "string", "max:255"]
         );
         assert_eq!(reqs[0].rules.get("is_public").unwrap(), &vec!["boolean"]);
+    }
+
+    #[test]
+    fn detects_crud_action_patterns_and_source_snippets() {
+        let php = r#"<?php
+namespace App\Http\Controllers;
+
+use App\Models\Post;
+use Illuminate\Http\JsonResponse;
+
+class PostController extends Controller
+{
+    public function index(): JsonResponse
+    {
+        return response()->json(Post::all());
+    }
+
+    public function show(Post $post): JsonResponse
+    {
+        return response()->json($post);
+    }
+
+    public function destroy(Post $post): JsonResponse
+    {
+        $post->delete();
+        return response()->json(null, 204);
+    }
+}
+"#;
+        let arena = mago_allocator::LocalArena::new();
+        let file = File::ephemeral(
+            Cow::Borrowed(b"app/Http/Controllers/PostController.php"),
+            Cow::Borrowed(php.as_bytes()),
+        );
+        let program = parse_file(&arena, &file);
+        let models = BTreeSet::from(["Post".to_string()]);
+        let (ctrls, _) = extract_controllers_from_program(
+            "app/Http/Controllers/PostController.php",
+            &file,
+            program,
+            &models,
+        );
+
+        assert_eq!(ctrls.len(), 1);
+        let defs = &ctrls[0].action_defs;
+        assert_eq!(defs.len(), 3);
+        assert_eq!(
+            defs[0].pattern,
+            ActionPattern::ListModel {
+                model: "Post".to_string()
+            }
+        );
+        assert!(
+            defs[0]
+                .source_snippet
+                .as_deref()
+                .unwrap()
+                .contains("Post::all()")
+        );
+        assert_eq!(
+            defs[1].pattern,
+            ActionPattern::ShowModel {
+                model: "Post".to_string()
+            }
+        );
+        assert_eq!(
+            defs[2].pattern,
+            ActionPattern::DeleteModel {
+                model: "Post".to_string()
+            }
+        );
     }
 }

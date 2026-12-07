@@ -82,4 +82,11 @@ fn generates_laravel_rust_project_for_mini_blog() {
     assert!(report.contains("## Composer Package Mappings"));
     assert!(report.contains("laravel/sanctum"));
     assert!(report.contains("n_plus_one"));
+
+    let post_handler = generated
+        .files
+        .get(&PathBuf::from("src/http/handlers/post.rs"))
+        .expect("post handler");
+    assert!(post_handler.contains("Post::query().find_or_fail(id).await?"));
+    assert!(post_handler.contains("Ok(Json(item))"));
 }

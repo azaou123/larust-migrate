@@ -174,10 +174,29 @@ pub struct FormRequestDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionPattern {
+    Custom,
+    ListModel { model: String },
+    ShowModel { model: String },
+    DeleteModel { model: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionDef {
+    pub name: String,
+    pub pattern: ActionPattern,
+    #[serde(default)]
+    pub source_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerDef {
     pub name: String,
     pub file_path: String,
     pub actions: Vec<String>,
+    #[serde(default)]
+    pub action_defs: Vec<ActionDef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

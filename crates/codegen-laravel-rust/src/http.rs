@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use larust_migrate_ir::{ControllerDef, FormRequestDef, LaravelProject, RouteDef};
+use larust_migrate_ir::{ActionPattern, ControllerDef, FormRequestDef, LaravelProject, RouteDef};
 
 use crate::naming::{sanitize_ident, to_snake_case};
 
@@ -12,7 +12,7 @@ pub struct HttpOutput {
     pub has_api_routes: bool,
 }
 
-pub fn generate_http(project: &LaravelProject) -> HttpOutput {
+pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput {
     let mut files = Vec::new();
 
     // 1. Form Requests -> src/http/requests/
@@ -41,7 +41,7 @@ pub fn generate_http(project: &LaravelProject) -> HttpOutput {
             .get(&ctrl.file_path)
             .expect("assigned controller module");
         let _ = writeln!(handlers_mod, "pub mod {mod_name};");
-        let (code, param_counts) = render_controller(ctrl, project);
+        let (code, param_counts) = render_controller(ctrl, project, include_data);
         for (action, count) in param_counts {
             handler_param_counts.insert((ctrl.name.clone(), action), count);
         }
@@ -296,6 +296,7 @@ fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) 
 fn render_controller(
     ctrl: &ControllerDef,
     project: &LaravelProject,
+    include_data: bool,
 ) -> (String, BTreeMap<String, usize>) {
     let route_params_by_action = collect_route_params_for_controller(&ctrl.name, project);
     let mut request_by_action: BTreeMap<String, &FormRequestDef> = BTreeMap::new();
@@ -307,27 +308,65 @@ fn render_controller(
         }
     }
 
-    let uses_params = ctrl
-        .actions
+    let pattern_by_action: BTreeMap<&str, &ActionPattern> = ctrl
+        .action_defs
         .iter()
-        .any(|a| route_params_by_action.get(a).is_some_and(|p| !p.is_empty()));
-    let uses_valid = ctrl
-        .actions
-        .iter()
-        .any(|a| request_by_action.contains_key(a));
+        .map(|d| (d.name.as_str(), &d.pattern))
+        .collect();
+
+    let model_exists = |m: &str| project.models.iter().any(|model| model.name == m);
+
+    let resolve_crud =
+        |action: &str, params_len: usize, has_valid: bool| -> Option<ActionPattern> {
+            if !include_data || has_valid {
+                return None;
+            }
+            let pat = pattern_by_action.get(action).copied()?;
+            match pat {
+                ActionPattern::ListModel { model } if params_len == 0 && model_exists(model) => {
+                    Some((*pat).clone())
+                }
+                ActionPattern::ShowModel { model } if params_len == 1 && model_exists(model) => {
+                    Some((*pat).clone())
+                }
+                ActionPattern::DeleteModel { model } if params_len == 1 && model_exists(model) => {
+                    Some((*pat).clone())
+                }
+                _ => None,
+            }
+        };
+
+    let mut uses_prelude = false;
+    let mut imported_reqs = BTreeSet::new();
+    let mut imported_models = BTreeSet::new();
+
+    for action in &ctrl.actions {
+        let params_len = route_params_by_action.get(action).map_or(0, Vec::len);
+        let has_valid = request_by_action.contains_key(action);
+        if params_len > 0 || has_valid {
+            uses_prelude = true;
+        }
+        if let Some(req) = request_by_action.get(action) {
+            imported_reqs.insert(req.name.as_str());
+        }
+        if let Some(crud) = resolve_crud(action, params_len, has_valid) {
+            uses_prelude = true;
+            match crud {
+                ActionPattern::ListModel { model }
+                | ActionPattern::ShowModel { model }
+                | ActionPattern::DeleteModel { model } => {
+                    imported_models.insert(model);
+                }
+                ActionPattern::Custom => {}
+            }
+        }
+    }
 
     let mut out = String::new();
     let _ = writeln!(out, "// Migrated from: {}", ctrl.file_path);
 
-    if uses_params || uses_valid {
+    if uses_prelude {
         let _ = writeln!(out, "use laravel::prelude::*;");
-    }
-
-    let mut imported_reqs = BTreeSet::new();
-    for action in &ctrl.actions {
-        if let Some(req) = request_by_action.get(action) {
-            imported_reqs.insert(req.name.as_str());
-        }
     }
     if !imported_reqs.is_empty() {
         let reqs: Vec<_> = imported_reqs.into_iter().collect();
@@ -337,7 +376,15 @@ fn render_controller(
             let _ = writeln!(out, "use crate::http::requests::{{{}}};", reqs.join(", "));
         }
     }
-    if uses_params || uses_valid {
+    if !imported_models.is_empty() {
+        let models: Vec<_> = imported_models.into_iter().collect();
+        if models.len() == 1 {
+            let _ = writeln!(out, "use crate::models::{};", models[0]);
+        } else {
+            let _ = writeln!(out, "use crate::models::{{{}}};", models.join(", "));
+        }
+    }
+    if uses_prelude {
         let _ = writeln!(out);
     }
 
@@ -357,6 +404,53 @@ fn render_controller(
             .cloned()
             .unwrap_or_default();
         emitted_counts.insert(action.clone(), params.len());
+
+        let has_valid = request_by_action.contains_key(action);
+        if let Some(crud) = resolve_crud(action, params.len(), has_valid) {
+            let _ = writeln!(
+                out,
+                "// Migrated deterministically from {}::{}()",
+                ctrl.file_path, action
+            );
+            match crud {
+                ActionPattern::ListModel { model } => {
+                    let _ = writeln!(
+                        out,
+                        "pub async fn {fn_name}() -> laravel::Result<Json<Vec<{model}>>> {{"
+                    );
+                    let _ = writeln!(out, "    let items = {model}::all().await?;");
+                    let _ = writeln!(out, "    Ok(Json(items))");
+                    let _ = writeln!(out, "}}");
+                }
+                ActionPattern::ShowModel { model } => {
+                    let _ = writeln!(
+                        out,
+                        "pub async fn {fn_name}(Params(id): Params<i64>) -> laravel::Result<Json<{model}>> {{"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    let item = {model}::query().find_or_fail(id).await?;"
+                    );
+                    let _ = writeln!(out, "    Ok(Json(item))");
+                    let _ = writeln!(out, "}}");
+                }
+                ActionPattern::DeleteModel { model } => {
+                    let _ = writeln!(
+                        out,
+                        "pub async fn {fn_name}(Params(id): Params<i64>) -> laravel::Result<laravel::axum::http::StatusCode> {{"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    let item = {model}::query().find_or_fail(id).await?;"
+                    );
+                    let _ = writeln!(out, "    item.delete().await?;");
+                    let _ = writeln!(out, "    Ok(laravel::axum::http::StatusCode::NO_CONTENT)");
+                    let _ = writeln!(out, "}}");
+                }
+                ActionPattern::Custom => {}
+            }
+            continue;
+        }
 
         let req_arg = request_by_action
             .get(action)
