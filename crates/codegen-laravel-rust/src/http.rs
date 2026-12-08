@@ -2,8 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use larust_migrate_ir::{ActionPattern, ControllerDef, FormRequestDef, LaravelProject, RouteDef};
+use larust_migrate_ir::{
+    ActionDef, ActionPattern, ControllerDef, FormRequestDef, LaravelProject, ListQuerySpec,
+    QueryFilterValue, RouteDef,
+};
 
+use crate::models::{ModelSchemaInfo, RenderedField, collect_model_schemas};
 use crate::naming::{sanitize_ident, to_snake_case};
 
 pub struct HttpOutput {
@@ -32,6 +36,11 @@ pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput
     files.push((PathBuf::from("src/http/requests/mod.rs"), requests_mod));
 
     // 2. Controllers -> src/http/handlers/
+    let model_schemas = if include_data {
+        collect_model_schemas(project)
+    } else {
+        BTreeMap::new()
+    };
     let controller_mods = assign_controller_modules(&project.controllers);
     let mut handlers_mod = String::new();
     let mut handler_param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -41,7 +50,7 @@ pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput
             .get(&ctrl.file_path)
             .expect("assigned controller module");
         let _ = writeln!(handlers_mod, "pub mod {mod_name};");
-        let (code, param_counts) = render_controller(ctrl, project, include_data);
+        let (code, param_counts) = render_controller(ctrl, project, include_data, &model_schemas);
         for (action, count) in param_counts {
             handler_param_counts.insert((ctrl.name.clone(), action), count);
         }
@@ -197,14 +206,11 @@ fn render_form_request(req: &FormRequestDef) -> String {
     out
 }
 
-fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) {
+fn infer_validation_field_type(rules: &[String]) -> (&'static str, bool) {
     let is_required = rules.iter().any(|r| r == "required");
     let is_bool = rules.iter().any(|r| r == "boolean" || r == "bool");
     let is_int = rules.iter().any(|r| r == "integer" || r == "int");
     let is_float = rules.iter().any(|r| r == "numeric" || r == "float");
-    let is_file = rules.iter().any(|r| {
-        r == "file" || r == "image" || r.starts_with("mimes:") || r.starts_with("mimetypes:")
-    });
 
     let base_type = if is_bool {
         "bool"
@@ -215,6 +221,15 @@ fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) 
     } else {
         "String"
     };
+
+    (base_type, is_required)
+}
+
+fn map_validation_rules(rules: &[String]) -> (String, Vec<String>, Vec<String>) {
+    let (base_type, is_required) = infer_validation_field_type(rules);
+    let is_file = rules.iter().any(|r| {
+        r == "file" || r == "image" || r.starts_with("mimes:") || r.starts_with("mimetypes:")
+    });
 
     let rust_type = if is_required {
         base_type.to_string()
@@ -297,65 +312,103 @@ fn render_controller(
     ctrl: &ControllerDef,
     project: &LaravelProject,
     include_data: bool,
+    model_schemas: &BTreeMap<String, ModelSchemaInfo>,
 ) -> (String, BTreeMap<String, usize>) {
     let route_params_by_action = collect_route_params_for_controller(&ctrl.name, project);
-    let mut request_by_action: BTreeMap<String, &FormRequestDef> = BTreeMap::new();
+    let request_by_name: BTreeMap<&str, &FormRequestDef> = project
+        .form_requests
+        .iter()
+        .map(|r| (r.name.as_str(), r))
+        .collect();
+    let mut request_by_ctrl_action: BTreeMap<String, &FormRequestDef> = BTreeMap::new();
     for req in &project.form_requests {
         if req.controller.as_deref() == Some(ctrl.name.as_str())
             && let Some(action) = &req.action
         {
-            request_by_action.entry(action.clone()).or_insert(req);
+            request_by_ctrl_action.entry(action.clone()).or_insert(req);
         }
     }
 
-    let pattern_by_action: BTreeMap<&str, &ActionPattern> = ctrl
+    let action_def_by_name: BTreeMap<&str, &ActionDef> = ctrl
         .action_defs
         .iter()
-        .map(|d| (d.name.as_str(), &d.pattern))
+        .map(|d| (d.name.as_str(), d))
         .collect();
+
+    let resolve_request = |action: &str| -> Option<&FormRequestDef> {
+        action_def_by_name
+            .get(action)
+            .and_then(|d| d.request_type.as_deref())
+            .and_then(|name| request_by_name.get(name).copied())
+            .or_else(|| request_by_ctrl_action.get(action).copied())
+    };
 
     let model_exists = |m: &str| project.models.iter().any(|model| model.name == m);
 
     let resolve_crud =
-        |action: &str, params_len: usize, has_valid: bool| -> Option<ActionPattern> {
-            if !include_data || has_valid {
+        |action: &str, params_len: usize, req: Option<&FormRequestDef>| -> Option<ActionPattern> {
+            if !include_data {
                 return None;
             }
-            let pat = pattern_by_action.get(action).copied()?;
+            let pat = &action_def_by_name.get(action)?.pattern;
             match pat {
-                ActionPattern::ListModel { model } if params_len == 0 && model_exists(model) => {
-                    Some((*pat).clone())
+                ActionPattern::ListModel { model, .. }
+                    if params_len == 0 && req.is_none() && model_exists(model) =>
+                {
+                    Some(pat.clone())
                 }
-                ActionPattern::ShowModel { model } if params_len == 1 && model_exists(model) => {
-                    Some((*pat).clone())
+                ActionPattern::ShowModel { model, .. }
+                    if params_len == 1 && req.is_none() && model_exists(model) =>
+                {
+                    Some(pat.clone())
                 }
-                ActionPattern::DeleteModel { model } if params_len == 1 && model_exists(model) => {
-                    Some((*pat).clone())
+                ActionPattern::DeleteModel { model }
+                    if params_len == 1 && req.is_none() && model_exists(model) =>
+                {
+                    Some(pat.clone())
+                }
+                ActionPattern::CreateModel { model, .. }
+                    if params_len == 0 && req.is_some() && model_exists(model) =>
+                {
+                    Some(pat.clone())
+                }
+                ActionPattern::UpdateModel { model, .. }
+                    if params_len == 1 && req.is_some() && model_exists(model) =>
+                {
+                    Some(pat.clone())
                 }
                 _ => None,
             }
         };
 
     let mut uses_prelude = false;
+    let mut uses_paginator = false;
     let mut imported_reqs = BTreeSet::new();
     let mut imported_models = BTreeSet::new();
 
     for action in &ctrl.actions {
         let params_len = route_params_by_action.get(action).map_or(0, Vec::len);
-        let has_valid = request_by_action.contains_key(action);
-        if params_len > 0 || has_valid {
+        let req = resolve_request(action);
+        if params_len > 0 || req.is_some() {
             uses_prelude = true;
         }
-        if let Some(req) = request_by_action.get(action) {
-            imported_reqs.insert(req.name.as_str());
+        if let Some(r) = req {
+            imported_reqs.insert(r.name.as_str());
         }
-        if let Some(crud) = resolve_crud(action, params_len, has_valid) {
+        if let Some(crud) = resolve_crud(action, params_len, req) {
             uses_prelude = true;
-            match crud {
-                ActionPattern::ListModel { model }
-                | ActionPattern::ShowModel { model }
+            match &crud {
+                ActionPattern::ListModel { model, query } => {
+                    if query.paginate.is_some() {
+                        uses_paginator = true;
+                    }
+                    imported_models.insert(model.clone());
+                }
+                ActionPattern::ShowModel { model, .. }
+                | ActionPattern::CreateModel { model, .. }
+                | ActionPattern::UpdateModel { model, .. }
                 | ActionPattern::DeleteModel { model } => {
-                    imported_models.insert(model);
+                    imported_models.insert(model.clone());
                 }
                 ActionPattern::Custom => {}
             }
@@ -367,6 +420,9 @@ fn render_controller(
 
     if uses_prelude {
         let _ = writeln!(out, "use laravel::prelude::*;");
+    }
+    if uses_paginator {
+        let _ = writeln!(out, "use laravel::pagination::Paginator;");
     }
     if !imported_reqs.is_empty() {
         let reqs: Vec<_> = imported_reqs.into_iter().collect();
@@ -405,46 +461,63 @@ fn render_controller(
             .unwrap_or_default();
         emitted_counts.insert(action.clone(), params.len());
 
-        let has_valid = request_by_action.contains_key(action);
-        if let Some(crud) = resolve_crud(action, params.len(), has_valid) {
+        let req = resolve_request(action);
+        if let Some(crud) = resolve_crud(action, params.len(), req) {
             let _ = writeln!(
                 out,
                 "// Migrated deterministically from {}::{}()",
                 ctrl.file_path, action
             );
             match crud {
-                ActionPattern::ListModel { model } => {
-                    let _ = writeln!(
-                        out,
-                        "pub async fn {fn_name}() -> laravel::Result<Json<Vec<{model}>>> {{"
+                ActionPattern::ListModel { model, query } => {
+                    render_list_handler(
+                        &mut out,
+                        &fn_name,
+                        &model,
+                        &query,
+                        model_schemas.get(&model),
                     );
-                    let _ = writeln!(out, "    let items = {model}::all().await?;");
-                    let _ = writeln!(out, "    Ok(Json(items))");
-                    let _ = writeln!(out, "}}");
                 }
-                ActionPattern::ShowModel { model } => {
-                    let _ = writeln!(
-                        out,
-                        "pub async fn {fn_name}(Params(id): Params<i64>) -> laravel::Result<Json<{model}>> {{"
+                ActionPattern::ShowModel { model, eager_loads } => {
+                    render_show_handler(
+                        &mut out,
+                        &fn_name,
+                        &model,
+                        &eager_loads,
+                        model_schemas.get(&model),
                     );
-                    let _ = writeln!(
-                        out,
-                        "    let item = {model}::query().find_or_fail(id).await?;"
+                }
+                ActionPattern::CreateModel { model, .. } => {
+                    let req = req.expect("validated CreateModel request");
+                    render_create_handler(
+                        &mut out,
+                        &fn_name,
+                        &model,
+                        req,
+                        model_schemas.get(&model),
                     );
-                    let _ = writeln!(out, "    Ok(Json(item))");
-                    let _ = writeln!(out, "}}");
+                }
+                ActionPattern::UpdateModel { model, .. } => {
+                    let req = req.expect("validated UpdateModel request");
+                    render_update_handler(
+                        &mut out,
+                        &fn_name,
+                        &model,
+                        req,
+                        model_schemas.get(&model),
+                    );
                 }
                 ActionPattern::DeleteModel { model } => {
                     let _ = writeln!(
                         out,
-                        "pub async fn {fn_name}(Params(id): Params<i64>) -> laravel::Result<laravel::axum::http::StatusCode> {{"
+                        "pub async fn {fn_name}(Params(id): Params<i64>) -> laravel::Result<StatusCode> {{"
                     );
                     let _ = writeln!(
                         out,
                         "    let item = {model}::query().find_or_fail(id).await?;"
                     );
                     let _ = writeln!(out, "    item.delete().await?;");
-                    let _ = writeln!(out, "    Ok(laravel::axum::http::StatusCode::NO_CONTENT)");
+                    let _ = writeln!(out, "    Ok(StatusCode::NO_CONTENT)");
                     let _ = writeln!(out, "}}");
                 }
                 ActionPattern::Custom => {}
@@ -452,9 +525,7 @@ fn render_controller(
             continue;
         }
 
-        let req_arg = request_by_action
-            .get(action)
-            .map(|req| format!("Valid(_input): Valid<{}>", req.name));
+        let req_arg = req.map(|r| format!("Valid(_input): Valid<{}>", r.name));
 
         let mut fn_args = Vec::new();
         let mut param_idents = Vec::new();
@@ -511,6 +582,309 @@ fn render_controller(
     }
 
     (out, emitted_counts)
+}
+
+fn render_list_handler(
+    out: &mut String,
+    fn_name: &str,
+    model: &str,
+    query: &ListQuerySpec,
+    schema: Option<&ModelSchemaInfo>,
+) {
+    let mut chain_steps = Vec::new();
+
+    if let Some(info) = schema {
+        for rel in &query.eager_loads {
+            if let Some(rel_ident) = info.emitted_relations.get(rel) {
+                chain_steps.push(format!(".with({model}::{rel_ident})"));
+            }
+        }
+        for filter in &query.filters {
+            if let Some(col) = info.columns.iter().find(|c| c.raw_name == filter.column)
+                && let Some(cond) = render_filter_condition(model, col, filter)
+            {
+                chain_steps.push(format!(".filter({cond})"));
+            }
+        }
+        for order in &query.orders {
+            if let Some(col) = info.columns.iter().find(|c| c.raw_name == order.column) {
+                if order.descending {
+                    chain_steps.push(format!(".order_by({model}::{}.desc())", col.rust_name));
+                } else {
+                    chain_steps.push(format!(".order_by({model}::{})", col.rust_name));
+                }
+            }
+        }
+    }
+
+    if let Some(per_page) = query.paginate {
+        let _ = writeln!(
+            out,
+            "pub async fn {fn_name}() -> laravel::Result<Json<Paginator<{model}>>> {{"
+        );
+        if chain_steps.is_empty() {
+            let _ = writeln!(
+                out,
+                "    let items = {model}::query().paginate({per_page}).await?;"
+            );
+        } else {
+            let _ = writeln!(out, "    let items = {model}::query()");
+            for step in chain_steps {
+                let _ = writeln!(out, "        {step}");
+            }
+            let _ = writeln!(out, "        .paginate({per_page})");
+            let _ = writeln!(out, "        .await?;");
+        }
+        let _ = writeln!(out, "    Ok(Json(items))");
+        let _ = writeln!(out, "}}");
+        return;
+    }
+
+    if let Some(limit) = query.limit {
+        chain_steps.push(format!(".limit({limit})"));
+    }
+
+    let _ = writeln!(
+        out,
+        "pub async fn {fn_name}() -> laravel::Result<Json<Vec<{model}>>> {{"
+    );
+    if chain_steps.is_empty() {
+        let _ = writeln!(out, "    let items = {model}::all().await?;");
+    } else {
+        let _ = writeln!(out, "    let items = {model}::query()");
+        for step in chain_steps {
+            let _ = writeln!(out, "        {step}");
+        }
+        let _ = writeln!(out, "        .get()");
+        let _ = writeln!(out, "        .await?;");
+    }
+    let _ = writeln!(out, "    Ok(Json(items))");
+    let _ = writeln!(out, "}}");
+}
+
+fn render_filter_condition(
+    model: &str,
+    col: &RenderedField,
+    filter: &larust_migrate_ir::QueryFilterDef,
+) -> Option<String> {
+    let col_ref = format!("{model}::{}", col.rust_name);
+    match &filter.value {
+        QueryFilterValue::Null => match filter.op.as_str() {
+            "is_null" if col.nullable => Some(format!("{col_ref}.is_null()")),
+            "is_not_null" if col.nullable => Some(format!("{col_ref}.is_not_null()")),
+            _ => None,
+        },
+        QueryFilterValue::String(s) if col.base_type == "String" => {
+            let op_fn = map_cmp_op(&filter.op)?;
+            Some(format!("{col_ref}.{op_fn}({s:?})"))
+        }
+        QueryFilterValue::Int(n) if col.base_type == "i64" => {
+            let op_fn = map_cmp_op(&filter.op)?;
+            Some(format!("{col_ref}.{op_fn}({n}_i64)"))
+        }
+        QueryFilterValue::Bool(b) if col.base_type == "bool" => match filter.op.as_str() {
+            "=" => Some(format!("{col_ref}.eq({b})")),
+            "!=" | "<>" => Some(format!("{col_ref}.ne({b})")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn map_cmp_op(op: &str) -> Option<&'static str> {
+    match op {
+        "=" => Some("eq"),
+        "!=" | "<>" => Some("ne"),
+        "<" => Some("lt"),
+        "<=" => Some("le"),
+        ">" => Some("gt"),
+        ">=" => Some("ge"),
+        _ => None,
+    }
+}
+
+fn render_show_handler(
+    out: &mut String,
+    fn_name: &str,
+    model: &str,
+    eager_loads: &[String],
+    schema: Option<&ModelSchemaInfo>,
+) {
+    let with_steps: Vec<String> = schema
+        .map(|info| {
+            eager_loads
+                .iter()
+                .filter_map(|rel| {
+                    info.emitted_relations
+                        .get(rel)
+                        .map(|ident| format!(".with({model}::{ident})"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let _ = writeln!(
+        out,
+        "pub async fn {fn_name}(Params(id): Params<i64>) -> laravel::Result<Json<{model}>> {{"
+    );
+    let _ = writeln!(
+        out,
+        "    let item = {model}::query(){}.find_or_fail(id).await?;",
+        with_steps.concat()
+    );
+    let _ = writeln!(out, "    Ok(Json(item))");
+    let _ = writeln!(out, "}}");
+}
+
+struct FormAssignmentPlan {
+    statements: Vec<String>,
+    todo_comments: Vec<String>,
+    missing_required: Vec<String>,
+    mapped_count: usize,
+}
+
+fn plan_form_assignments(
+    model: &str,
+    req: &FormRequestDef,
+    schema: Option<&ModelSchemaInfo>,
+) -> FormAssignmentPlan {
+    let mut statements = Vec::new();
+    let mut todo_comments = Vec::new();
+    let mut mapped_raw_cols = BTreeSet::new();
+    let mut seen_fields = BTreeSet::new();
+    let mut mapped_count = 0usize;
+
+    for (field, rules) in &req.rules {
+        if field.contains('.') || field.contains('*') {
+            continue;
+        }
+        let req_ident = sanitize_ident(field);
+        if !seen_fields.insert(req_ident.clone()) {
+            continue;
+        }
+        let (req_base_type, is_required) = infer_validation_field_type(rules);
+        if let Some(info) = schema
+            && let Some(col) = info
+                .columns
+                .iter()
+                .find(|c| c.raw_name == *field && c.base_type == req_base_type)
+        {
+            mapped_raw_cols.insert(col.raw_name.clone());
+            mapped_count += 1;
+            if is_required {
+                statements.push(format!(
+                    "    pending = pending.{}(input.{req_ident});",
+                    col.rust_name
+                ));
+            } else {
+                statements.push(format!(
+                    "    if let Some(val) = input.{req_ident} {{\n        pending = pending.{}(val);\n    }}",
+                    col.rust_name
+                ));
+            }
+        } else {
+            todo_comments.push(format!(
+                "    // TODO(migrate): map validated field `{field}` to `{model}`"
+            ));
+        }
+    }
+
+    let mut missing_required = Vec::new();
+    if let Some(info) = schema {
+        for col in &info.columns {
+            if !col.nullable
+                && !col.has_default
+                && col.raw_name != "id"
+                && col.raw_name != "created_at"
+                && col.raw_name != "updated_at"
+                && !mapped_raw_cols.contains(&col.raw_name)
+            {
+                missing_required.push(col.raw_name.clone());
+            }
+        }
+    }
+
+    FormAssignmentPlan {
+        statements,
+        todo_comments,
+        missing_required,
+        mapped_count,
+    }
+}
+
+fn render_create_handler(
+    out: &mut String,
+    fn_name: &str,
+    model: &str,
+    req: &FormRequestDef,
+    schema: Option<&ModelSchemaInfo>,
+) {
+    let plan = plan_form_assignments(model, req, schema);
+    let input_pat = if plan.mapped_count > 0 {
+        "input"
+    } else {
+        "_input"
+    };
+    let mut_kw = if plan.mapped_count > 0 { "mut " } else { "" };
+
+    let _ = writeln!(
+        out,
+        "pub async fn {fn_name}(Valid({input_pat}): Valid<{}>) -> laravel::Result<(StatusCode, Json<{model}>)> {{",
+        req.name
+    );
+    let _ = writeln!(out, "    let {mut_kw}pending = {model}::create();");
+    for stmt in plan.statements {
+        let _ = writeln!(out, "{stmt}");
+    }
+    for comment in plan.todo_comments {
+        let _ = writeln!(out, "{comment}");
+    }
+    if !plan.missing_required.is_empty() {
+        let _ = writeln!(
+            out,
+            "    // TODO(migrate): supply required column(s) not in request: {}",
+            plan.missing_required.join(", ")
+        );
+    }
+    let _ = writeln!(out, "    let item = pending.await?;");
+    let _ = writeln!(out, "    Ok((StatusCode::CREATED, Json(item)))");
+    let _ = writeln!(out, "}}");
+}
+
+fn render_update_handler(
+    out: &mut String,
+    fn_name: &str,
+    model: &str,
+    req: &FormRequestDef,
+    schema: Option<&ModelSchemaInfo>,
+) {
+    let plan = plan_form_assignments(model, req, schema);
+    let input_pat = if plan.mapped_count > 0 {
+        "input"
+    } else {
+        "_input"
+    };
+    let mut_kw = if plan.mapped_count > 0 { "mut " } else { "" };
+
+    let _ = writeln!(
+        out,
+        "pub async fn {fn_name}(Params(id): Params<i64>, Valid({input_pat}): Valid<{}>) -> laravel::Result<Json<{model}>> {{",
+        req.name
+    );
+    let _ = writeln!(
+        out,
+        "    let mut item = {model}::query().find_or_fail(id).await?;"
+    );
+    let _ = writeln!(out, "    let {mut_kw}pending = item.update();");
+    for stmt in plan.statements {
+        let _ = writeln!(out, "{stmt}");
+    }
+    for comment in plan.todo_comments {
+        let _ = writeln!(out, "{comment}");
+    }
+    let _ = writeln!(out, "    pending.await?;");
+    let _ = writeln!(out, "    Ok(Json(item))");
+    let _ = writeln!(out, "}}");
 }
 
 fn collect_route_params_for_controller(
@@ -645,7 +1019,17 @@ fn render_routes_file(
 
 #[cfg(test)]
 mod tests {
-    use super::map_validation_rules;
+    use std::collections::BTreeMap;
+
+    use larust_migrate_ir::{
+        ActionDef, ActionPattern, ControllerDef, EloquentModel, FormRequestDef, LaravelProject,
+        ListQuerySpec, ModelRelation, QueryFilterDef, QueryFilterValue, QueryOrderDef,
+        RelationKind, RouteDef,
+    };
+
+    use crate::models::collect_model_schemas;
+
+    use super::{map_validation_rules, render_controller};
 
     #[test]
     fn maps_string_and_numeric_validation_bounds() {
@@ -668,5 +1052,147 @@ mod tests {
         assert_eq!(num_ty, "i64");
         assert_eq!(num_attrs, vec!["min_value(-1)", "max_value(100)"]);
         assert!(num_todos.is_empty());
+    }
+
+    #[test]
+    fn renders_list_query_modifiers_create_and_update_handlers() {
+        let project = LaravelProject {
+            root_path: ".".to_string(),
+            name: Some("acme/blog".to_string()),
+            php_version: None,
+            laravel_version: None,
+            packages: vec![],
+            migrations: vec![],
+            models: vec![
+                EloquentModel {
+                    name: "User".to_string(),
+                    file_path: "app/Models/User.php".to_string(),
+                    table_name: Some("users".to_string()),
+                    fillable: vec!["name".to_string()],
+                    casts: BTreeMap::new(),
+                    relations: vec![],
+                },
+                EloquentModel {
+                    name: "Post".to_string(),
+                    file_path: "app/Models/Post.php".to_string(),
+                    table_name: Some("posts".to_string()),
+                    fillable: vec!["title".to_string(), "published".to_string()],
+                    casts: BTreeMap::from([("published".to_string(), "boolean".to_string())]),
+                    relations: vec![ModelRelation {
+                        name: "author".to_string(),
+                        kind: RelationKind::BelongsTo,
+                        target_model: "User".to_string(),
+                        foreign_key: Some("title".to_string()),
+                    }],
+                },
+            ],
+            routes: vec![
+                RouteDef {
+                    method: "GET".to_string(),
+                    uri: "/posts".to_string(),
+                    handler: "PostController@index".to_string(),
+                    middleware: vec![],
+                    file_path: "routes/api.php".to_string(),
+                },
+                RouteDef {
+                    method: "POST".to_string(),
+                    uri: "/posts".to_string(),
+                    handler: "PostController@store".to_string(),
+                    middleware: vec![],
+                    file_path: "routes/api.php".to_string(),
+                },
+                RouteDef {
+                    method: "PUT".to_string(),
+                    uri: "/posts/{post}".to_string(),
+                    handler: "PostController@update".to_string(),
+                    middleware: vec![],
+                    file_path: "routes/api.php".to_string(),
+                },
+            ],
+            form_requests: vec![FormRequestDef {
+                name: "StorePostRequest".to_string(),
+                file_path: "app/Http/Requests/StorePostRequest.php".to_string(),
+                rules: BTreeMap::from([
+                    (
+                        "title".to_string(),
+                        vec!["required".to_string(), "string".to_string()],
+                    ),
+                    ("published".to_string(), vec!["boolean".to_string()]),
+                ]),
+                controller: None,
+                action: None,
+            }],
+            controllers: vec![ControllerDef {
+                name: "PostController".to_string(),
+                file_path: "app/Http/Controllers/PostController.php".to_string(),
+                actions: vec![
+                    "index".to_string(),
+                    "store".to_string(),
+                    "update".to_string(),
+                ],
+                action_defs: vec![
+                    ActionDef {
+                        name: "index".to_string(),
+                        pattern: ActionPattern::ListModel {
+                            model: "Post".to_string(),
+                            query: ListQuerySpec {
+                                filters: vec![QueryFilterDef {
+                                    column: "published".to_string(),
+                                    op: "=".to_string(),
+                                    value: QueryFilterValue::Bool(true),
+                                }],
+                                orders: vec![QueryOrderDef {
+                                    column: "id".to_string(),
+                                    descending: true,
+                                }],
+                                eager_loads: vec!["author".to_string()],
+                                limit: None,
+                                paginate: Some(15),
+                            },
+                        },
+                        request_type: None,
+                        source_snippet: None,
+                    },
+                    ActionDef {
+                        name: "store".to_string(),
+                        pattern: ActionPattern::CreateModel {
+                            model: "Post".to_string(),
+                            request_type: Some("StorePostRequest".to_string()),
+                        },
+                        request_type: Some("StorePostRequest".to_string()),
+                        source_snippet: None,
+                    },
+                    ActionDef {
+                        name: "update".to_string(),
+                        pattern: ActionPattern::UpdateModel {
+                            model: "Post".to_string(),
+                            request_type: Some("StorePostRequest".to_string()),
+                        },
+                        request_type: Some("StorePostRequest".to_string()),
+                        source_snippet: None,
+                    },
+                ],
+            }],
+            blade_views: vec![],
+            diagnostics: vec![],
+        };
+
+        let schemas = collect_model_schemas(&project);
+        let (code, _) = render_controller(&project.controllers[0], &project, true, &schemas);
+
+        assert!(code.contains("use laravel::pagination::Paginator;"));
+        assert!(code.contains("Json<Paginator<Post>>"));
+        assert!(code.contains(".with(Post::author)"));
+        assert!(code.contains(".filter(Post::published.eq(true))"));
+        assert!(code.contains(".order_by(Post::id.desc())"));
+        assert!(code.contains(".paginate(15)"));
+        assert!(code.contains(
+            "Valid(input): Valid<StorePostRequest>) -> laravel::Result<(StatusCode, Json<Post>)>"
+        ));
+        assert!(code.contains("let mut pending = Post::create();"));
+        assert!(code.contains("pending = pending.title(input.title);"));
+        assert!(code.contains("if let Some(val) = input.published"));
+        assert!(code.contains("Params(id): Params<i64>, Valid(input): Valid<StorePostRequest>) -> laravel::Result<Json<Post>>"));
+        assert!(code.contains("let mut pending = item.update();"));
     }
 }

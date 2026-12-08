@@ -84,11 +84,12 @@ pub fn analyze_project(root: impl AsRef<Path>) -> Result<LaravelProject, Analyze
     let models = models::scan_models(root, &mut diagnostics)?;
     let routes = routes::scan_routes(root, &mut diagnostics)?;
     let mut form_requests = requests::scan_form_requests(root, &mut diagnostics)?;
-    let (controllers, inline_requests) =
-        controllers::scan_controllers(root, &models, &mut diagnostics)?;
-
-    let mut used_req_names: std::collections::BTreeSet<String> =
+    let form_request_names: std::collections::BTreeSet<String> =
         form_requests.iter().map(|r| r.name.clone()).collect();
+    let (mut controllers, inline_requests) =
+        controllers::scan_controllers(root, &models, &form_request_names, &mut diagnostics)?;
+
+    let mut used_req_names = form_request_names;
     for mut req in inline_requests {
         let base = req.name.clone();
         let mut candidate = base.clone();
@@ -96,6 +97,32 @@ pub fn analyze_project(root: impl AsRef<Path>) -> Result<LaravelProject, Analyze
         while !used_req_names.insert(candidate.clone()) {
             candidate = format!("{base}{idx}");
             idx += 1;
+        }
+        if candidate != base {
+            for ctrl in &mut controllers {
+                if req.controller.as_deref() == Some(ctrl.name.as_str()) {
+                    for action_def in &mut ctrl.action_defs {
+                        if req.action.as_deref() == Some(action_def.name.as_str()) {
+                            if action_def.request_type.as_deref() == Some(base.as_str()) {
+                                action_def.request_type = Some(candidate.clone());
+                            }
+                            match &mut action_def.pattern {
+                                larust_migrate_ir::ActionPattern::CreateModel {
+                                    request_type,
+                                    ..
+                                }
+                                | larust_migrate_ir::ActionPattern::UpdateModel {
+                                    request_type,
+                                    ..
+                                } if request_type.as_deref() == Some(base.as_str()) => {
+                                    *request_type = Some(candidate.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
         req.name = candidate;
         form_requests.push(req);

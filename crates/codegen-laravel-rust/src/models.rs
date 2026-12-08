@@ -8,6 +8,40 @@ use larust_migrate_ir::{
 
 use crate::naming::{naive_pluralize, sanitize_ident, to_snake_case};
 
+pub(crate) struct ModelSchemaInfo {
+    pub(crate) columns: Vec<RenderedField>,
+    pub(crate) emitted_relations: BTreeMap<String, String>,
+}
+
+pub(crate) fn collect_model_schemas(project: &LaravelProject) -> BTreeMap<String, ModelSchemaInfo> {
+    let table_columns = collect_table_columns(project);
+    let mut schemas = BTreeMap::new();
+
+    for model in &project.models {
+        let expected_table = expected_table_for_model(model);
+        let migration_cols = table_columns.get(&expected_table).map(Vec::as_slice);
+        let columns = build_model_columns(model, migration_cols);
+        let mut emitted_relations = BTreeMap::new();
+        for rel in &model.relations {
+            if matches!(
+                plan_relation(model, rel, &columns, project, &table_columns),
+                PlannedRelation::Emit { .. }
+            ) {
+                emitted_relations.insert(rel.name.clone(), sanitize_ident(&rel.name));
+            }
+        }
+        schemas.insert(
+            model.name.clone(),
+            ModelSchemaInfo {
+                columns,
+                emitted_relations,
+            },
+        );
+    }
+
+    schemas
+}
+
 pub fn generate_models(project: &LaravelProject) -> Vec<(PathBuf, String)> {
     let table_columns = collect_table_columns(project);
     let mut files = Vec::new();
@@ -192,13 +226,14 @@ fn render_model(
     out
 }
 
-struct RenderedField {
-    raw_name: String,
-    rust_name: String,
-    rust_type: String,
-    nullable: bool,
-    has_default: bool,
-    column_rename: Option<String>,
+pub(crate) struct RenderedField {
+    pub(crate) raw_name: String,
+    pub(crate) rust_name: String,
+    pub(crate) base_type: String,
+    pub(crate) rust_type: String,
+    pub(crate) nullable: bool,
+    pub(crate) has_default: bool,
+    pub(crate) column_rename: Option<String>,
 }
 
 fn build_model_columns(
@@ -218,15 +253,17 @@ fn build_model_columns(
                 }
                 let column_rename = (rust_name != col.name).then(|| col.name.clone());
                 let base_type =
-                    map_column_rust_type(col, model.casts.get(&col.name).map(String::as_str));
+                    map_column_rust_type(col, model.casts.get(&col.name).map(String::as_str))
+                        .to_string();
                 let rust_type = if col.nullable {
                     format!("Option<{base_type}>")
                 } else {
-                    base_type.to_string()
+                    base_type.clone()
                 };
                 RenderedField {
                     raw_name: col.name.clone(),
                     rust_name,
+                    base_type,
                     rust_type,
                     nullable: col.nullable,
                     has_default: col.default_value.is_some(),
@@ -240,6 +277,7 @@ fn build_model_columns(
     let mut fields = vec![RenderedField {
         raw_name: "id".to_string(),
         rust_name: "id".to_string(),
+        base_type: "i64".to_string(),
         rust_type: "i64".to_string(),
         nullable: false,
         has_default: false,
@@ -254,7 +292,7 @@ fn build_model_columns(
         let rust_name = sanitize_ident(field);
         let column_rename = (rust_name != *field).then(|| field.clone());
         let cast = model.casts.get(field).map(String::as_str);
-        let rust_type = match cast {
+        let base_type = match cast {
             Some("boolean" | "bool") => "bool",
             Some("integer" | "int") => "i64",
             Some("datetime" | "timestamp") => "Timestamp",
@@ -267,7 +305,8 @@ fn build_model_columns(
         fields.push(RenderedField {
             raw_name: field.clone(),
             rust_name,
-            rust_type,
+            base_type: base_type.clone(),
+            rust_type: base_type,
             nullable: false,
             has_default: false,
             column_rename,

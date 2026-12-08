@@ -175,17 +175,75 @@ pub struct FormRequestDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueryFilterValue {
+    String(String),
+    Int(i64),
+    Bool(bool),
+    Null,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueryFilterDef {
+    pub column: String,
+    pub op: String,
+    pub value: QueryFilterValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueryOrderDef {
+    pub column: String,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListQuerySpec {
+    #[serde(default)]
+    pub filters: Vec<QueryFilterDef>,
+    #[serde(default)]
+    pub orders: Vec<QueryOrderDef>,
+    #[serde(default)]
+    pub eager_loads: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub paginate: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionPattern {
     Custom,
-    ListModel { model: String },
-    ShowModel { model: String },
-    DeleteModel { model: String },
+    ListModel {
+        model: String,
+        #[serde(default)]
+        query: ListQuerySpec,
+    },
+    ShowModel {
+        model: String,
+        #[serde(default)]
+        eager_loads: Vec<String>,
+    },
+    CreateModel {
+        model: String,
+        #[serde(default)]
+        request_type: Option<String>,
+    },
+    UpdateModel {
+        model: String,
+        #[serde(default)]
+        request_type: Option<String>,
+    },
+    DeleteModel {
+        model: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionDef {
     pub name: String,
     pub pattern: ActionPattern,
+    #[serde(default)]
+    pub request_type: Option<String>,
     #[serde(default)]
     pub source_snippet: Option<String>,
 }
