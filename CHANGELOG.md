@@ -2,6 +2,20 @@
 
 All notable changes to `larust-migrate` are documented in this file.
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Deterministic `store` / `update` CRUD & Query Modifiers (`ir` + `php-analyzer` + `codegen-laravel-rust`):**
+  - Detects standalone `FormRequest` parameters and `Model::create($validated)` / `$model->update($validated)` JSON handlers, emitting `Model::create()` and `item.update()` builders wired with `Valid<T>` field assignments and missing-column diagnostics.
+  - Parses fluent Eloquent chains (`with`, `where`, `whereNull`, `whereNotNull`, `orderBy`, `orderByDesc`, `latest`, `oldest`, `limit`/`take`, `paginate`/`simplePaginate`) and emits typed `.filter(...)`, `.order_by(...)`, `.with(...)`, `.limit(...)`, and `Json<Paginator<Model>>` handlers.
+- **Middleware & Auth Guard Translation (`php-analyzer` + `codegen-laravel-rust`):**
+  - Scans `app/Http/Middleware/**/*.php`, `bootstrap/app.php` aliases/groups/global registrations, and `app/Http/Kernel.php` arrays into `MiddlewareDef` IR nodes.
+  - Emits `#[middleware]` stubs under `src/http/middleware/`, wires `.with_middleware(...)` in `src/app.rs`, and attaches `Authenticate`, `RedirectIfAuthenticated`, `RequireVerifiedEmail`, `ValidateSignature`, `Throttle::per_minute` / `Throttle::per`, and custom alias middleware onto generated routes.
+  - Derives `Authenticatable` (and `MustVerifyEmail` when `email_verified_at` is present) on eligible `User` models using `PasswordHash`, `RememberToken`, `#[serde(skip)]`, and `.with_auth(...)` in `src/app.rs`.
+- **Policy Extraction & Scaffolding (`php-analyzer` + `codegen-laravel-rust`):**
+  - Scans `app/Policies/**/*.php` for policy abilities (`before`, model-scoped, and user-only methods) and emits `#[policy]` modules under `src/policies/`.
+- **CLI & Reporting (`cli` + `codegen-laravel-rust`):** Reports discovered Middleware and Policies counts in `larust-migrate analyze` and `MIGRATION_REPORT.md`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

@@ -1,6 +1,6 @@
 # `larust-migrate`
 
-> **Status:** `v0.2.0` — All 7 workspace crates implemented (`cli`, `ir`, `package-registry`, `php-analyzer`, `codegen-laravel-rust`, `ai-bridge`, `verifier`)  
+> **Status:** `v0.3.0` — All 7 workspace crates implemented (`cli`, `ir`, `package-registry`, `php-analyzer`, `codegen-laravel-rust`, `ai-bridge`, `verifier`)  
 > **Target Ecosystem:** Laravel (PHP 8.x–12.x) → **Laravel Rust** (`laravel-rust` 0.2.0, Tokio + Axum)
 
 An open-source, **deterministic-first + AI-assisted** migration toolkit that helps teams analyze, scaffold, translate, and verify migrations from PHP **Laravel** applications to idiomatic **Laravel Rust**.
@@ -32,10 +32,11 @@ cargo run -p larust-migrate -- proxy fixtures/mini-blog --format caddy
 
 ## Real-World Validation
 
-Tested on a live Laravel 12 multi-tenant application (`club-ms`: **57 migrations, 22+ Eloquent models, 166 routes, 34 controllers, 95 Blade views**):
+Tested on a live Laravel 12 multi-tenant application (`club-ms`: **57 migrations, 22 Eloquent models, 155 routes, 34 controllers, 2 middleware, 3 policies, 95 Blade views**):
 * All **57 migrations** (`Schema::create`, `Schema::table` alters, `->change()`, `decimal`, `enum`, `rememberToken`) executed cleanly on SQLite.
 * **44 inline `$request->validate([...])` blocks** were extracted into typed `#[laravel::input]` structs wired via `Valid<T>`.
-* All **170 generated Rust files** compiled against `laravel-rust` 0.2.0 with **0 errors and 0 warnings**, and `route:list` + `serve` booted cleanly on `127.0.0.1:8000`.
+* `User` model derives `Authenticatable` + `MustVerifyEmail` (`PasswordHash`, `RememberToken`, `.with_auth(...)`), custom `#[middleware]` + route middleware (`auth`, `verified`, `guest`, `signed`, `throttle`, custom aliases) are wired, and `#[policy]` modules (`CellPolicy`, `MeetingPolicy`, `ProjectPolicy`) are scaffolded.
+* All **177 generated Rust files** compile against `laravel-rust` 0.2.0 with **0 errors and 0 warnings**.
 
 ---
 
