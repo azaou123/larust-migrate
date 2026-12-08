@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use larust_migrate_ir::{
     ActionDef, ActionPattern, ControllerDef, FormRequestDef, LaravelProject, ListQuerySpec,
-    QueryFilterValue, RouteDef,
+    MiddlewareDef, QueryFilterValue, RouteDef,
 };
 
 use crate::models::{ModelSchemaInfo, RenderedField, collect_model_schemas};
@@ -64,11 +64,32 @@ pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput
     }
     files.push((PathBuf::from("src/http/handlers/mod.rs"), handlers_mod));
 
+    // 2.5 Middleware -> src/http/middleware/
+    let mw_fn_names = assign_middleware_functions(&project.middleware);
+    let has_middleware = !project.middleware.is_empty();
+    if has_middleware {
+        let mut mw_mod = String::new();
+        for mw in &project.middleware {
+            let fn_name = mw_fn_names
+                .get(&(mw.file_path.clone(), mw.name.clone()))
+                .expect("assigned middleware function name");
+            let _ = writeln!(mw_mod, "pub mod {fn_name};");
+            let _ = writeln!(mw_mod, "pub use {fn_name}::{fn_name};");
+            files.push((
+                PathBuf::from(format!("src/http/middleware/{fn_name}.rs")),
+                render_middleware_file(mw, fn_name),
+            ));
+        }
+        files.push((PathBuf::from("src/http/middleware/mod.rs"), mw_mod));
+    }
+
     // 3. src/http/mod.rs
-    files.push((
-        PathBuf::from("src/http/mod.rs"),
-        "pub mod handlers;\npub mod requests;\n".to_string(),
-    ));
+    let http_mod = if has_middleware {
+        "pub mod handlers;\npub mod middleware;\npub mod requests;\n"
+    } else {
+        "pub mod handlers;\npub mod requests;\n"
+    };
+    files.push((PathBuf::from("src/http/mod.rs"), http_mod.to_string()));
 
     // 4. Routes -> src/routes/
     let mut api_routes = Vec::new();
@@ -94,6 +115,7 @@ pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput
                 project,
                 &controller_mods,
                 &handler_param_counts,
+                &mw_fn_names,
             ),
         ));
     }
@@ -106,6 +128,7 @@ pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput
                 project,
                 &controller_mods,
                 &handler_param_counts,
+                &mw_fn_names,
             ),
         ));
     }
@@ -916,23 +939,79 @@ fn extract_uri_params(uri: &str) -> Vec<String> {
     params
 }
 
+pub(crate) fn assign_middleware_functions(
+    middleware: &[MiddlewareDef],
+) -> BTreeMap<(String, String), String> {
+    let mut seen = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for mw in middleware {
+        let base = sanitize_ident(&to_snake_case(&mw.name));
+        let mut unique = base.clone();
+        let mut suffix = 2;
+        while !seen.insert(unique.clone()) {
+            unique = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        assigned.insert((mw.file_path.clone(), mw.name.clone()), unique);
+    }
+    assigned
+}
+
+fn render_middleware_file(mw: &MiddlewareDef, fn_name: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "// Migrated from: {}", mw.file_path);
+    if let Some(alias) = &mw.alias {
+        let _ = writeln!(out, "// Alias: `{alias}`");
+    }
+    if !mw.groups.is_empty() {
+        let _ = writeln!(out, "// Groups: {}", mw.groups.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "use laravel::http::{{Next, Request, Response, middleware}};"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "// TODO(migrate): port middleware logic from {}",
+        mw.file_path
+    );
+    let _ = writeln!(out, "#[middleware]");
+    let _ = writeln!(
+        out,
+        "pub async fn {fn_name}(request: Request, next: Next) -> laravel::Result<Response> {{"
+    );
+    let _ = writeln!(out, "    Ok(next.run(request).await)");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 fn render_routes_file(
     routes: &[&RouteDef],
     project: &LaravelProject,
     controller_mods: &BTreeMap<String, String>,
     handler_param_counts: &BTreeMap<(String, String), usize>,
+    mw_fn_names: &BTreeMap<(String, String), String>,
 ) -> String {
+    let mut mw_lookup: BTreeMap<String, String> = BTreeMap::new();
+    for mw in &project.middleware {
+        if let Some(fn_name) = mw_fn_names.get(&(mw.file_path.clone(), mw.name.clone())) {
+            if let Some(alias) = &mw.alias {
+                mw_lookup.insert(alias.clone(), fn_name.clone());
+            }
+            mw_lookup
+                .entry(mw.name.clone())
+                .or_insert_with(|| fn_name.clone());
+        }
+    }
+
     let mut used_mods = BTreeSet::new();
+    let mut used_auth_imports = BTreeSet::new();
+    let mut used_http_mw_imports = BTreeSet::new();
+    let mut uses_custom_mw_mod = false;
     let mut body_lines = Vec::new();
 
     for route in routes {
-        if !route.middleware.is_empty() {
-            body_lines.push(format!(
-                "    // TODO(migrate): attach middleware {:?}",
-                route.middleware
-            ));
-        }
-
         let verb = match route.method.as_str() {
             "GET" => "get",
             "POST" => "post",
@@ -941,6 +1020,12 @@ fn render_routes_file(
             "DELETE" => "delete",
             "OPTIONS" => "options",
             other => {
+                if !route.middleware.is_empty() {
+                    body_lines.push(format!(
+                        "    // TODO(migrate): attach middleware {:?}",
+                        route.middleware
+                    ));
+                }
                 body_lines.push(format!(
                     "    // TODO(migrate): unsupported HTTP method `{other}` for {} -> {}",
                     route.uri, route.handler
@@ -960,6 +1045,12 @@ fn render_routes_file(
                 .unwrap_or(0);
 
             if route_param_count != handler_params {
+                if !route.middleware.is_empty() {
+                    body_lines.push(format!(
+                        "    // TODO(migrate): attach middleware {:?}",
+                        route.middleware
+                    ));
+                }
                 body_lines.push(format!(
                     "    // TODO(migrate): parameter count mismatch ({route_param_count} vs {handler_params}) for {} {} -> {}",
                     route.method, route.uri, route.handler
@@ -967,16 +1058,67 @@ fn render_routes_file(
                 continue;
             }
 
+            let mut mw_chains = Vec::new();
+            let mut unmapped_mw = Vec::new();
+
+            for raw_mw in &route.middleware {
+                match map_route_middleware(raw_mw, &mw_lookup) {
+                    MappedMiddleware::BuiltinAuth { expr, import, note } => {
+                        if let Some(comment) = note {
+                            body_lines.push(format!("    // TODO(migrate): {comment}"));
+                        }
+                        used_auth_imports.insert(import);
+                        if !mw_chains.contains(&expr) {
+                            mw_chains.push(expr);
+                        }
+                    }
+                    MappedMiddleware::BuiltinHttp { expr, import } => {
+                        used_http_mw_imports.insert(import);
+                        if !mw_chains.contains(&expr) {
+                            mw_chains.push(expr);
+                        }
+                    }
+                    MappedMiddleware::Custom(fn_name) => {
+                        uses_custom_mw_mod = true;
+                        let expr = format!("http_middleware::{fn_name}");
+                        if !mw_chains.contains(&expr) {
+                            mw_chains.push(expr);
+                        }
+                    }
+                    MappedMiddleware::Unmapped => {
+                        unmapped_mw.push(raw_mw.clone());
+                    }
+                }
+            }
+
+            if !unmapped_mw.is_empty() {
+                body_lines.push(format!(
+                    "    // TODO(migrate): attach unmapped middleware {:?}",
+                    unmapped_mw
+                ));
+            }
+
             let mod_name = controller_mods
                 .get(&ctrl.file_path)
                 .expect("assigned controller module");
             let fn_name = sanitize_ident(action);
             used_mods.insert(mod_name.clone());
+
+            let chain_suffix: String = mw_chains
+                .into_iter()
+                .map(|m| format!(".middleware({m})"))
+                .collect();
             body_lines.push(format!(
-                "    route.{verb}({:?}, {mod_name}::{fn_name});",
+                "    route.{verb}({:?}, {mod_name}::{fn_name}){chain_suffix};",
                 route.uri
             ));
         } else {
+            if !route.middleware.is_empty() {
+                body_lines.push(format!(
+                    "    // TODO(migrate): attach middleware {:?}",
+                    route.middleware
+                ));
+            }
             body_lines.push(format!(
                 "    // TODO(migrate): wire handler `{}` for {} {}",
                 route.handler, route.method, route.uri
@@ -988,7 +1130,32 @@ fn render_routes_file(
     if let Some(first) = routes.first() {
         let _ = writeln!(out, "// Migrated from: {}", first.file_path);
     }
+    if !used_auth_imports.is_empty() {
+        let items: Vec<_> = used_auth_imports.into_iter().collect();
+        if items.len() == 1 {
+            let _ = writeln!(out, "use laravel::auth::{};", items[0]);
+        } else {
+            let _ = writeln!(out, "use laravel::auth::{{{}}};", items.join(", "));
+        }
+    }
+    if !used_http_mw_imports.is_empty() {
+        let items: Vec<_> = used_http_mw_imports.into_iter().collect();
+        if items.len() == 1 {
+            let _ = writeln!(out, "use laravel::http::middleware::{};", items[0]);
+        } else {
+            let _ = writeln!(
+                out,
+                "use laravel::http::middleware::{{{}}};",
+                items.join(", ")
+            );
+        }
+    }
     let _ = writeln!(out, "use laravel::prelude::*;");
+
+    if uses_custom_mw_mod {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "use crate::http::middleware as http_middleware;");
+    }
 
     if !used_mods.is_empty() {
         let _ = writeln!(out);
@@ -1017,19 +1184,111 @@ fn render_routes_file(
     out
 }
 
+enum MappedMiddleware {
+    BuiltinAuth {
+        expr: String,
+        import: &'static str,
+        note: Option<String>,
+    },
+    BuiltinHttp {
+        expr: String,
+        import: &'static str,
+    },
+    Custom(String),
+    Unmapped,
+}
+
+fn map_route_middleware(raw: &str, custom_lookup: &BTreeMap<String, String>) -> MappedMiddleware {
+    if raw == "auth" || raw == "auth:web" {
+        return MappedMiddleware::BuiltinAuth {
+            expr: "Authenticate".to_string(),
+            import: "Authenticate",
+            note: None,
+        };
+    }
+    if raw == "auth:sanctum" || raw == "auth:api" {
+        return MappedMiddleware::BuiltinAuth {
+            expr: "Authenticate".to_string(),
+            import: "Authenticate",
+            note: Some(format!(
+                "replace session `Authenticate` with stateless `Authenticate::via::<...>()` for `{raw}`"
+            )),
+        };
+    }
+    if raw == "guest" || raw.starts_with("guest:") {
+        return MappedMiddleware::BuiltinAuth {
+            expr: "RedirectIfAuthenticated".to_string(),
+            import: "RedirectIfAuthenticated",
+            note: None,
+        };
+    }
+    if raw == "verified" {
+        return MappedMiddleware::BuiltinAuth {
+            expr: "RequireVerifiedEmail".to_string(),
+            import: "RequireVerifiedEmail",
+            note: None,
+        };
+    }
+    if raw == "signed" {
+        return MappedMiddleware::BuiltinHttp {
+            expr: "ValidateSignature".to_string(),
+            import: "ValidateSignature",
+        };
+    }
+    if let Some(spec) = raw.strip_prefix("throttle:") {
+        let mut parts = spec.split(',').map(str::trim);
+        if let Some(max_str) = parts.next()
+            && let Ok(max) = max_str.parse::<u32>()
+            && max > 0
+        {
+            match parts.next() {
+                None => {
+                    if parts.next().is_none() {
+                        return MappedMiddleware::BuiltinHttp {
+                            expr: format!("Throttle::per_minute({max})"),
+                            import: "Throttle",
+                        };
+                    }
+                }
+                Some(mins_str) => {
+                    if parts.next().is_none()
+                        && let Ok(mins) = mins_str.parse::<u64>()
+                        && mins > 0
+                    {
+                        let expr = if mins == 1 {
+                            format!("Throttle::per_minute({max})")
+                        } else {
+                            format!("Throttle::per({max}, {mins}.minutes())")
+                        };
+                        return MappedMiddleware::BuiltinHttp {
+                            expr,
+                            import: "Throttle",
+                        };
+                    }
+                }
+            }
+        }
+        return MappedMiddleware::Unmapped;
+    }
+    if let Some(fn_name) = custom_lookup.get(raw) {
+        return MappedMiddleware::Custom(fn_name.clone());
+    }
+    MappedMiddleware::Unmapped
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use larust_migrate_ir::{
         ActionDef, ActionPattern, ControllerDef, EloquentModel, FormRequestDef, LaravelProject,
-        ListQuerySpec, ModelRelation, QueryFilterDef, QueryFilterValue, QueryOrderDef,
-        RelationKind, RouteDef,
+        ListQuerySpec, MiddlewareDef, ModelRelation, QueryFilterDef, QueryFilterValue,
+        QueryOrderDef, RelationKind, RouteDef,
     };
 
     use crate::models::collect_model_schemas;
 
-    use super::{map_validation_rules, render_controller};
+    use super::{generate_http, map_validation_rules, render_controller};
 
     #[test]
     fn maps_string_and_numeric_validation_bounds() {
@@ -1196,5 +1455,95 @@ mod tests {
         assert!(code.contains("if let Some(val) = input.published"));
         assert!(code.contains("Params(id): Params<i64>, Valid(input): Valid<StorePostRequest>) -> laravel::Result<Json<Post>>"));
         assert!(code.contains("let mut pending = item.update();"));
+    }
+
+    #[test]
+    fn wires_route_middleware_and_generates_custom_middleware_files() {
+        let project = LaravelProject {
+            root_path: ".".to_string(),
+            name: Some("acme/app".to_string()),
+            php_version: None,
+            laravel_version: None,
+            packages: vec![],
+            migrations: vec![],
+            models: vec![],
+            routes: vec![
+                RouteDef {
+                    method: "GET".to_string(),
+                    uri: "/dashboard".to_string(),
+                    handler: "HomeController@index".to_string(),
+                    middleware: vec![
+                        "auth".to_string(),
+                        "verified".to_string(),
+                        "onboarding.completed".to_string(),
+                    ],
+                    file_path: "routes/web.php".to_string(),
+                },
+                RouteDef {
+                    method: "POST".to_string(),
+                    uri: "/login".to_string(),
+                    handler: "HomeController@login".to_string(),
+                    middleware: vec![
+                        "guest".to_string(),
+                        "signed".to_string(),
+                        "throttle:6,1".to_string(),
+                        "throttle:10,5".to_string(),
+                        "unknown.mw".to_string(),
+                    ],
+                    file_path: "routes/web.php".to_string(),
+                },
+            ],
+            form_requests: vec![],
+            controllers: vec![ControllerDef {
+                name: "HomeController".to_string(),
+                file_path: "app/Http/Controllers/HomeController.php".to_string(),
+                actions: vec!["index".to_string(), "login".to_string()],
+                action_defs: vec![],
+            }],
+            middleware: vec![MiddlewareDef {
+                name: "EnsureOnboardingCompleted".to_string(),
+                file_path: "app/Http/Middleware/EnsureOnboardingCompleted.php".to_string(),
+                alias: Some("onboarding.completed".to_string()),
+                groups: vec![],
+                source_snippet: None,
+            }],
+            policies: vec![],
+            blade_views: vec![],
+            diagnostics: vec![],
+        };
+
+        let out = generate_http(&project, false);
+        let mw_file = out
+            .files
+            .iter()
+            .find(|(p, _)| p.ends_with("src/http/middleware/ensure_onboarding_completed.rs"))
+            .map(|(_, c)| c.as_str())
+            .expect("custom middleware file");
+        assert!(mw_file.contains("#[middleware]"));
+        assert!(mw_file.contains("pub async fn ensure_onboarding_completed("));
+
+        let routes_web = out
+            .files
+            .iter()
+            .find(|(p, _)| p.ends_with("src/routes/web.rs"))
+            .map(|(_, c)| c.as_str())
+            .expect("web.rs");
+
+        assert!(routes_web.contains(
+            "use laravel::auth::{Authenticate, RedirectIfAuthenticated, RequireVerifiedEmail};"
+        ));
+        assert!(
+            routes_web.contains("use laravel::http::middleware::{Throttle, ValidateSignature};")
+        );
+        assert!(routes_web.contains("use crate::http::middleware as http_middleware;"));
+        assert!(routes_web.contains(
+            "route.get(\"/dashboard\", home::index).middleware(Authenticate).middleware(RequireVerifiedEmail).middleware(http_middleware::ensure_onboarding_completed);"
+        ));
+        assert!(routes_web.contains(
+            "route.post(\"/login\", home::login).middleware(RedirectIfAuthenticated).middleware(ValidateSignature).middleware(Throttle::per_minute(6)).middleware(Throttle::per(10, 5.minutes()));"
+        ));
+        assert!(
+            routes_web.contains("// TODO(migrate): attach unmapped middleware [\"unknown.mw\"]")
+        );
     }
 }

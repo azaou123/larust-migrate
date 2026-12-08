@@ -42,6 +42,39 @@ pub(crate) fn collect_model_schemas(project: &LaravelProject) -> BTreeMap<String
     schemas
 }
 
+fn has_authenticatable_columns(columns: &[RenderedField]) -> bool {
+    let has_id = columns.iter().any(|c| c.raw_name == "id");
+    let has_email = columns
+        .iter()
+        .any(|c| c.raw_name == "email" && !c.nullable && c.base_type == "String");
+    let has_password = columns
+        .iter()
+        .any(|c| c.raw_name == "password" && !c.nullable && c.base_type == "String");
+    let has_remember = columns
+        .iter()
+        .any(|c| c.raw_name == "remember_token" && c.nullable && c.base_type == "String");
+    has_id && has_email && has_password && has_remember
+}
+
+fn has_email_verified_column(columns: &[RenderedField]) -> bool {
+    columns
+        .iter()
+        .any(|c| c.raw_name == "email_verified_at" && c.nullable && c.base_type == "Timestamp")
+}
+
+pub(crate) fn user_is_authenticatable(project: &LaravelProject) -> bool {
+    let Some(user_model) = project.models.iter().find(|m| m.name == "User") else {
+        return false;
+    };
+    let table_columns = collect_table_columns(project);
+    let expected_table = expected_table_for_model(user_model);
+    let columns = build_model_columns(
+        user_model,
+        table_columns.get(&expected_table).map(Vec::as_slice),
+    );
+    has_authenticatable_columns(&columns)
+}
+
 pub fn generate_models(project: &LaravelProject) -> Vec<(PathBuf, String)> {
     let table_columns = collect_table_columns(project);
     let mut files = Vec::new();
@@ -159,9 +192,26 @@ fn render_model(
         .iter()
         .any(|c| c.rust_type.contains("serde_json::Value"));
     let uses_ip_addr = columns.iter().any(|c| c.rust_type.contains("IpAddr"));
+    let is_auth_user = model.name == "User" && has_authenticatable_columns(&columns);
+    let has_verify_email = is_auth_user && has_email_verified_column(&columns);
 
     let mut out = String::new();
     let _ = writeln!(out, "// Migrated from: {}", model.file_path);
+
+    if is_auth_user {
+        if has_verify_email {
+            let _ = writeln!(
+                out,
+                "use laravel::auth::{{Authenticatable, MustVerifyEmail, RememberToken}};"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "use laravel::auth::{{Authenticatable, RememberToken}};"
+            );
+        }
+        let _ = writeln!(out, "use laravel::hash::PasswordHash;");
+    }
 
     let model_import_list: Vec<_> = model_imports.into_iter().collect();
     let _ = writeln!(
@@ -203,6 +253,13 @@ fn render_model(
     } else {
         let _ = writeln!(out, "#[model]");
     }
+    if is_auth_user {
+        if has_verify_email {
+            let _ = writeln!(out, "#[derive(Authenticatable, MustVerifyEmail)]");
+        } else {
+            let _ = writeln!(out, "#[derive(Authenticatable)]");
+        }
+    }
     let _ = writeln!(out, "pub struct {} {{", model.name);
 
     for col in &columns {
@@ -212,7 +269,15 @@ fn render_model(
         if let Some(orig) = &col.column_rename {
             let _ = writeln!(out, "    #[column({orig:?})]");
         }
-        let _ = writeln!(out, "    pub {}: {},", col.rust_name, col.rust_type);
+        if is_auth_user && col.raw_name == "password" {
+            let _ = writeln!(out, "    #[serde(skip)]");
+            let _ = writeln!(out, "    pub {}: PasswordHash,", col.rust_name);
+        } else if is_auth_user && col.raw_name == "remember_token" {
+            let _ = writeln!(out, "    #[serde(skip)]");
+            let _ = writeln!(out, "    pub {}: Option<RememberToken>,", col.rust_name);
+        } else {
+            let _ = writeln!(out, "    pub {}: {},", col.rust_name, col.rust_type);
+        }
     }
 
     if !rendered_relations.is_empty() {
@@ -443,5 +508,97 @@ fn plan_relation(
                 rel.name, rel.target_model
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use larust_migrate_ir::{
+        ColumnDef, EloquentModel, LaravelProject, MigrationFile, SchemaOpKind, SchemaOperation,
+    };
+
+    use super::{generate_models, user_is_authenticatable};
+
+    fn col(name: &str, col_type: &str, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            column_type: col_type.to_string(),
+            nullable,
+            unique: false,
+            constrained: false,
+            default_value: None,
+            unsigned: false,
+            precision: None,
+            scale: None,
+            enum_values: vec![],
+            is_change: false,
+        }
+    }
+
+    #[test]
+    fn emits_authenticatable_and_must_verify_email_when_user_has_required_columns() {
+        let mut project = LaravelProject {
+            root_path: ".".to_string(),
+            name: Some("acme/app".to_string()),
+            php_version: None,
+            laravel_version: None,
+            packages: vec![],
+            migrations: vec![MigrationFile {
+                file_path: "database/migrations/create_users_table.php".to_string(),
+                table_name: Some("users".to_string()),
+                columns: vec![],
+                has_raw_sql: false,
+                operations: vec![SchemaOperation {
+                    kind: SchemaOpKind::Create,
+                    table_name: "users".to_string(),
+                    columns: vec![
+                        col("id", "bigIncrements", false),
+                        col("email", "string", false),
+                        col("email_verified_at", "timestamp", true),
+                        col("password", "string", false),
+                        col("remember_token", "rememberToken", true),
+                    ],
+                }],
+            }],
+            models: vec![EloquentModel {
+                name: "User".to_string(),
+                file_path: "app/Models/User.php".to_string(),
+                table_name: Some("users".to_string()),
+                fillable: vec![],
+                casts: BTreeMap::new(),
+                relations: vec![],
+            }],
+            routes: vec![],
+            form_requests: vec![],
+            controllers: vec![],
+            middleware: vec![],
+            policies: vec![],
+            blade_views: vec![],
+            diagnostics: vec![],
+        };
+
+        assert!(user_is_authenticatable(&project));
+        let files = generate_models(&project);
+        let user_rs = files
+            .iter()
+            .find(|(p, _)| p.ends_with("user.rs"))
+            .map(|(_, c)| c.as_str())
+            .expect("user.rs");
+        assert!(user_rs.contains("#[derive(Authenticatable, MustVerifyEmail)]"));
+        assert!(user_rs.contains("#[serde(skip)]\n    pub password: PasswordHash,"));
+        assert!(user_rs.contains("#[serde(skip)]\n    pub remember_token: Option<RememberToken>,"));
+
+        // Removing remember_token falls back cleanly to a plain model.
+        project.migrations[0].operations[0].columns.pop();
+        assert!(!user_is_authenticatable(&project));
+        let files_plain = generate_models(&project);
+        let user_plain = files_plain
+            .iter()
+            .find(|(p, _)| p.ends_with("user.rs"))
+            .map(|(_, c)| c.as_str())
+            .expect("user.rs");
+        assert!(!user_plain.contains("Authenticatable"));
     }
 }

@@ -2,6 +2,7 @@ mod http;
 mod migrations;
 mod models;
 mod naming;
+mod policies;
 mod scaffold;
 
 use std::collections::BTreeMap;
@@ -122,11 +123,17 @@ impl CodegenTarget for LaravelRustTarget {
         let include_data = options.phases.contains(&MigrationPhase::Data);
         let include_http = options.phases.contains(&MigrationPhase::Http);
 
+        let mut has_policies = false;
         if include_data {
             for (path, content) in migrations::generate_migrations(project) {
                 files.insert(path, content);
             }
             for (path, content) in models::generate_models(project) {
+                files.insert(path, content);
+            }
+            let (policy_files, emitted_policies) = policies::generate_policies(project);
+            has_policies = emitted_policies;
+            for (path, content) in policy_files {
                 files.insert(path, content);
             }
         }
@@ -141,9 +148,13 @@ impl CodegenTarget for LaravelRustTarget {
             (false, false)
         };
 
-        for (path, content) in
-            scaffold::scaffold_files(project, options, has_web_routes, has_api_routes)
-        {
+        for (path, content) in scaffold::scaffold_files(
+            project,
+            options,
+            has_web_routes,
+            has_api_routes,
+            has_policies,
+        ) {
             files.insert(path, content);
         }
 

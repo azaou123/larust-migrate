@@ -11,6 +11,7 @@ pub fn scaffold_files(
     options: &GenerateOptions,
     has_web_routes: bool,
     has_api_routes: bool,
+    has_policies: bool,
 ) -> Vec<(PathBuf, String)> {
     let include_data = options.phases.contains(&MigrationPhase::Data);
     let include_http = options.phases.contains(&MigrationPhase::Http);
@@ -32,11 +33,18 @@ pub fn scaffold_files(
         ),
         (
             PathBuf::from("src/lib.rs"),
-            render_lib_rs(include_data, include_http),
+            render_lib_rs(include_data, include_http, has_policies),
         ),
         (
             PathBuf::from("src/app.rs"),
-            render_app_rs(has_migrations, has_web_routes, has_api_routes),
+            render_app_rs(
+                project,
+                include_data,
+                include_http,
+                has_migrations,
+                has_web_routes,
+                has_api_routes,
+            ),
         ),
         (
             PathBuf::from("src/main.rs"),
@@ -117,7 +125,7 @@ DATABASE_URL={db_url}
     )
 }
 
-fn render_lib_rs(include_data: bool, include_http: bool) -> String {
+fn render_lib_rs(include_data: bool, include_http: bool, has_policies: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "pub mod app;");
     if include_http {
@@ -126,13 +134,45 @@ fn render_lib_rs(include_data: bool, include_http: bool) -> String {
     if include_data {
         let _ = writeln!(out, "pub mod models;");
     }
+    if has_policies {
+        let _ = writeln!(out, "pub mod policies;");
+    }
     if include_http {
         let _ = writeln!(out, "pub mod routes;");
     }
     out
 }
 
-fn render_app_rs(has_migrations: bool, has_web_routes: bool, has_api_routes: bool) -> String {
+fn render_app_rs(
+    project: &LaravelProject,
+    include_data: bool,
+    include_http: bool,
+    has_migrations: bool,
+    has_web_routes: bool,
+    has_api_routes: bool,
+) -> String {
+    let has_auth_user = include_data && crate::models::user_is_authenticatable(project);
+
+    let mut global_mw = Vec::new();
+    let mut web_mw = Vec::new();
+    let mut api_mw = Vec::new();
+    if include_http && !project.middleware.is_empty() {
+        let mw_names = crate::http::assign_middleware_functions(&project.middleware);
+        for mw in &project.middleware {
+            if let Some(fn_name) = mw_names.get(&(mw.file_path.clone(), mw.name.clone())) {
+                for g in &mw.groups {
+                    match g.as_str() {
+                        "global" => global_mw.push(fn_name.clone()),
+                        "web" => web_mw.push(fn_name.clone()),
+                        "api" => api_mw.push(fn_name.clone()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let has_app_mw = !global_mw.is_empty() || !web_mw.is_empty() || !api_mw.is_empty();
+
     let mut out = String::new();
     let _ = writeln!(out, "use laravel::Application;");
     let _ = writeln!(out, "use laravel::foundation::ApplicationBuilder;");
@@ -144,14 +184,60 @@ fn render_app_rs(has_migrations: bool, has_web_routes: bool, has_api_routes: boo
         );
         let _ = writeln!(out);
     }
+    if has_app_mw {
+        let _ = writeln!(out, "use crate::http::middleware as http_middleware;");
+    }
+    if has_auth_user {
+        let _ = writeln!(out, "use crate::models::User;");
+    }
     if has_web_routes || has_api_routes {
         let _ = writeln!(out, "use crate::routes;");
+    }
+    if has_app_mw || has_auth_user || has_web_routes || has_api_routes {
         let _ = writeln!(out);
     }
     let _ = writeln!(out, "pub fn configure() -> ApplicationBuilder {{");
     let _ = writeln!(out, "    Application::configure()");
     if has_migrations {
         let _ = writeln!(out, "        .with_migrations(migrations())");
+    }
+    if has_auth_user {
+        let _ = writeln!(out, "        .with_auth(|auth, _| {{");
+        let _ = writeln!(
+            out,
+            "            auth.session::<laravel::model::Users<User>>();"
+        );
+        let _ = writeln!(out, "        }})");
+    }
+    if has_app_mw {
+        let _ = writeln!(out, "        .with_middleware(|middleware, _| {{");
+        for fn_name in &global_mw {
+            let _ = writeln!(
+                out,
+                "            middleware.append(http_middleware::{fn_name});"
+            );
+        }
+        if !web_mw.is_empty() {
+            let _ = writeln!(out, "            middleware.web(|web| {{");
+            for fn_name in &web_mw {
+                let _ = writeln!(
+                    out,
+                    "                web.append(http_middleware::{fn_name});"
+                );
+            }
+            let _ = writeln!(out, "            }});");
+        }
+        if !api_mw.is_empty() {
+            let _ = writeln!(out, "            middleware.api(|api| {{");
+            for fn_name in &api_mw {
+                let _ = writeln!(
+                    out,
+                    "                api.append(http_middleware::{fn_name});"
+                );
+            }
+            let _ = writeln!(out, "            }});");
+        }
+        let _ = writeln!(out, "        }})");
     }
     if has_web_routes || has_api_routes {
         let _ = writeln!(out, "        .with_routing(|routing, _| {{");
@@ -187,6 +273,8 @@ fn render_migration_report(project: &LaravelProject) -> String {
     let _ = writeln!(out, "- **Routes:** {}", summary.routes_count);
     let _ = writeln!(out, "- **FormRequests:** {}", summary.form_requests_count);
     let _ = writeln!(out, "- **Controllers:** {}", summary.controllers_count);
+    let _ = writeln!(out, "- **Middleware:** {}", summary.middleware_count);
+    let _ = writeln!(out, "- **Policies:** {}", summary.policies_count);
     let _ = writeln!(out, "- **Blade Views:** {}", summary.blade_views_count);
 
     if !project.packages.is_empty() {

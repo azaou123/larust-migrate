@@ -610,6 +610,8 @@ fn print_report(project: &LaravelProject, emit_ir: Option<&std::path::Path>) {
     println!("  - Routes        : {}", summary.routes_count);
     println!("  - FormRequests  : {}", summary.form_requests_count);
     println!("  - Controllers   : {}", summary.controllers_count);
+    println!("  - Middleware    : {}", summary.middleware_count);
+    println!("  - Policies      : {}", summary.policies_count);
     println!("  - Blade Views   : {}", summary.blade_views_count);
 
     if !project.packages.is_empty() {

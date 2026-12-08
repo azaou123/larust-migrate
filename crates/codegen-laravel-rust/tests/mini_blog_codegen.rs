@@ -71,9 +71,11 @@ fn generates_laravel_rust_project_for_mini_blog() {
         .get(&PathBuf::from("src/routes/api.rs"))
         .expect("api routes");
     assert!(api_routes.contains("route.get(\"/posts\", post::index);"));
-    assert!(api_routes.contains("route.post(\"/posts\", post::store);"));
+    assert!(api_routes.contains("route.post(\"/posts\", post::store).middleware(Authenticate);"));
     assert!(api_routes.contains("route.get(\"/posts/{post}\", post::show);"));
-    assert!(api_routes.contains("route.get(\"/v1/me/posts\", post::index);"));
+    assert!(
+        api_routes.contains("route.get(\"/v1/me/posts\", post::index).middleware(Authenticate);")
+    );
 
     let report = generated
         .files
@@ -87,6 +89,7 @@ fn generates_laravel_rust_project_for_mini_blog() {
         .files
         .get(&PathBuf::from("src/http/handlers/post.rs"))
         .expect("post handler");
+    assert!(post_handler.contains("Post::create()"));
     assert!(post_handler.contains("Post::query().find_or_fail(id).await?"));
     assert!(post_handler.contains("Ok(Json(item))"));
 }
