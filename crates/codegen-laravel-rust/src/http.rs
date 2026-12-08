@@ -73,8 +73,9 @@ pub fn generate_http(project: &LaravelProject, include_data: bool) -> HttpOutput
             let fn_name = mw_fn_names
                 .get(&(mw.file_path.clone(), mw.name.clone()))
                 .expect("assigned middleware function name");
-            let _ = writeln!(mw_mod, "pub mod {fn_name};");
-            let _ = writeln!(mw_mod, "pub use {fn_name}::{fn_name};");
+            let _ = writeln!(mw_mod, "#[path = \"{fn_name}.rs\"]");
+            let _ = writeln!(mw_mod, "mod {fn_name}_mod;");
+            let _ = writeln!(mw_mod, "pub use {fn_name}_mod::{fn_name};");
             files.push((
                 PathBuf::from(format!("src/http/middleware/{fn_name}.rs")),
                 render_middleware_file(mw, fn_name),
