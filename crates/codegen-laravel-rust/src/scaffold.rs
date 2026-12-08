@@ -273,6 +273,8 @@ mod tests {
             routes: vec![],
             form_requests: vec![],
             controllers: vec![],
+            middleware: vec![],
+            policies: vec![],
             blade_views: vec![],
             diagnostics: vec![],
         };

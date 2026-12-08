@@ -1,8 +1,10 @@
 mod ast;
 mod composer;
 mod controllers;
+mod middleware;
 mod migrations;
 mod models;
+mod policies;
 mod requests;
 mod routes;
 
@@ -130,6 +132,8 @@ pub fn analyze_project(root: impl AsRef<Path>) -> Result<LaravelProject, Analyze
     form_requests.sort_by(|a, b| a.name.cmp(&b.name).then(a.file_path.cmp(&b.file_path)));
 
     let blade_views = scan_blade_views(root)?;
+    let middleware = middleware::scan_middleware(root, &mut diagnostics)?;
+    let policies = policies::scan_policies(root, &models, &mut diagnostics)?;
 
     if !blade_views.is_empty() {
         diagnostics.push(MigrationDiagnostic {
@@ -162,6 +166,8 @@ pub fn analyze_project(root: impl AsRef<Path>) -> Result<LaravelProject, Analyze
         routes,
         form_requests,
         controllers,
+        middleware,
+        policies,
         blade_views,
         diagnostics,
     })

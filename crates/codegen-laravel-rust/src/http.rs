@@ -1173,6 +1173,8 @@ mod tests {
                     },
                 ],
             }],
+            middleware: vec![],
+            policies: vec![],
             blade_views: vec![],
             diagnostics: vec![],
         };

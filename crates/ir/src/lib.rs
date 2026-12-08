@@ -15,6 +15,10 @@ pub struct LaravelProject {
     pub routes: Vec<RouteDef>,
     pub form_requests: Vec<FormRequestDef>,
     pub controllers: Vec<ControllerDef>,
+    #[serde(default)]
+    pub middleware: Vec<MiddlewareDef>,
+    #[serde(default)]
+    pub policies: Vec<PolicyDef>,
     pub blade_views: Vec<String>,
     pub diagnostics: Vec<MigrationDiagnostic>,
 }
@@ -45,6 +49,8 @@ impl LaravelProject {
             routes_count: self.routes.len(),
             form_requests_count: self.form_requests.len(),
             controllers_count: self.controllers.len(),
+            middleware_count: self.middleware.len(),
+            policies_count: self.policies.len(),
             blade_views_count: self.blade_views.len(),
             warnings_count,
             blockers_count,
@@ -257,6 +263,40 @@ pub struct ControllerDef {
     pub action_defs: Vec<ActionDef>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MiddlewareDef {
+    pub name: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub source_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyAbilityDef {
+    pub name: String,
+    pub accepts_model: bool,
+    #[serde(default)]
+    pub target_model: Option<String>,
+    #[serde(default)]
+    pub is_before: bool,
+    #[serde(default)]
+    pub source_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyDef {
+    pub name: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub target_model: Option<String>,
+    #[serde(default)]
+    pub abilities: Vec<PolicyAbilityDef>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
@@ -282,6 +322,10 @@ pub struct ReadinessSummary {
     pub routes_count: usize,
     pub form_requests_count: usize,
     pub controllers_count: usize,
+    #[serde(default)]
+    pub middleware_count: usize,
+    #[serde(default)]
+    pub policies_count: usize,
     pub blade_views_count: usize,
     pub warnings_count: usize,
     pub blockers_count: usize,
@@ -344,6 +388,8 @@ mod tests {
             }],
             form_requests: vec![],
             controllers: vec![],
+            middleware: vec![],
+            policies: vec![],
             blade_views: vec!["resources/views/welcome.blade.php".to_string()],
             diagnostics: vec![MigrationDiagnostic {
                 severity: DiagnosticSeverity::Warning,
